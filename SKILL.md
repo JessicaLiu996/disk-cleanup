@@ -33,7 +33,9 @@ description: Safely diagnose and free up disk space across macOS, Windows, and L
    python3 <skill_dir>/scripts/scan_disk.py --format markdown
    ```
    *(Windows 上改用 `python` 或 `py -3`；可用 `--min-file-mb 200` 调整大文件阈值、`--stale-days 30` 调整旧安装包/闲置项目天数。若目标机器无 Python 3，则使用 `references/os-guides.md` 中的只读命令采集同等数据。)*
-3. **追查神秘大户**：若 Top 5 占用或扫描结果中出现地图未收录的大目录（如 macOS `~/Library/Containers/<UUID>`、Linux `.local`/`.cache` 哈希目录、Windows 未知 `AppData` 大目录），只读下钻一层（`ls`/`du`）识别其所属应用和内容类型；查不清则标「未知，不动」。
+3. **先看卷用量和分类概览，再追查大项。** 优先查看开发者数据、文稿和可定位的应用支持数据、缓存与日志。macOS 的应用本体和照片图库默认仅查索引总量，系统卷和快照只作概览。用户提供的系统储存截图可补充同一设备的分类数字，注明来源；索引缺失或权限不足时标明覆盖范围。
+4. **按缓存地图逐层辨认。** 从大目录向内查到有明确用途和处理后果的子路径；数据库、凭据、个人资料和云端占位项遵守保护规则。混合目录本身只解释占用。未知项给出路径、可测占用和原因，只出现在只读观察中。仅按后缀和时间识别的安装包或磁盘镜像先交用户审查。达到扫描限额的结果标为部分统计。软链或联接指向的目标要另行只读核实归属、占用、保护项并确认范围后才可处理。原生命令的作用范围也必须落在已确认的路径内。地图新增的人工规则也要由 Agent 核对实际路径与保护项后再用于决策。
+5. **读数口径。** 各类别是本次访问路径的合计，可能与系统设置不同。卷用量与已扫描文件的差额含系统管理数据、未访问区域及文件系统计量差异。绿灯数字按候选的本机文件占用估算，排除已知共享硬链接，原生清理命令可能只回收其中一部分；黄灯给出待审占用。入废纸篓的大小另记，实际释放量以第四步复测为准。
 
 ### Step 2：对照缓存地图，输出三灯决策清单（纯对话）
 
@@ -41,7 +43,7 @@ description: Safely diagnose and free up disk space across macOS, Windows, and L
 
 按以下 3 级归类并统一编排连续编号（`#1`, `#2`, ...）：
 
-- **🟢 绿灯（安全可清）**：纯缓存、临时文件、过期安装包、已验证可再生的精准子目录（如 `uv`/`pip`/`npm`/`Homebrew`/Xcode `DerivedData`/Chrome `Service Worker` & `ChromeDebug`/飞书 `profile_explorer`/Telegram `postbox/media`）。
+- **🟢 绿灯（安全可清）**：纯缓存、临时文件、已核实可重新取得的过期安装包、已验证可再生的精准子目录（如 `uv`/`pip`/`npm`/`Homebrew`/Xcode `DerivedData`/Chrome 的 `Service Worker/ScriptCache` 和调试配置下的 `Cache/Cache_Data`/飞书 `profile_explorer`/Telegram `postbox/media`）。
 - **🟡 黄灯（需人工判断，只允许可逆操作或引导应用内清理）**：
   - 微信/QQ/钉钉/企业微信 → **优先引导走 App 内「设置 → 存储空间」清理**，不手删沙盒数据库。
   - 长期未动项目的 `node_modules`/`target`/`.venv`、下载压缩包、大文件（> 200 MB）、ML 大模型缓存、废纸篓/回收站、B站等离线视频子目录 → 说明内容画像与重建成本，最多建议「移入废纸篓」或「自行打开审查」，**绝不直接 `rm`**。
@@ -51,7 +53,7 @@ description: Safely diagnose and free up disk space across macOS, Windows, and L
 
 ```markdown
 ## 一句话结论
-> 最大占用为 **<最大项与大小>**；预计安全可释放 **🟢 约 X GB**，人工审查后最多还可释放 **🟡 约 Y GB**。建议优先清理：**#1、#2、#3**。
+> 最大占用为 **<最大项与大小>**；预计安全可释放 **🟢 约 X GB**，需人工审查的项目占用 **🟡 约 Y GB**。建议优先清理：**#1、#2、#3**。
 
 ## 磁盘现状与 Top 5 占用
 - 系统：<OS> | 主盘：已用 A GB / 总计 B GB（可用 C GB，使用率 P%）

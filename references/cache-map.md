@@ -30,7 +30,7 @@
 
 ### 🟢 / 🟡 Xcode & 移动端构建（macOS）
 - **🟢 `~/Library/Developer/Xcode/DerivedData`**：编译产物与索引，动辄 10–40 GB，删后下次打开项目重编。
-- **🟢 `~/Library/Developer/CoreSimulator/Caches`** & 失效模拟器：`xcrun simctl list devices unavailable` 查看，`xcrun simctl delete unavailable` 清理。
+- **🟢 `~/Library/Developer/CoreSimulator/Caches`**：退出模拟器后仅处理这个缓存目录。失效设备及其数据需要在 Xcode 中单独审查。
 - **🟡 `~/Library/Developer/Xcode/iOS DeviceSupport`**：旧版真机调试符号，可删不再连接的旧 iOS 版本。
 - **🔴 `~/Library/Developer/Xcode/Archives`**：历史打包归档（含 dSYM），需确认无发版追溯需求再动。
 
@@ -57,18 +57,15 @@
 > **通用前提**：清理浏览器缓存前**必须先退出对应浏览器进程**，否则边删边重建或锁文件报错。
 > **通用红线（🚫 绝不能碰）**：`Bookmarks`、`Login Data`、`Cookies`、`History`、`Preferences`、`IndexedDB`（网页应用本地数据库/草稿/登录态）、`Local Storage`。
 
-### 🟢 Chrome / Chromium 系 `Service Worker`（隐藏大户，实战可达 20–30 GB）
-- **是什么**：在线文档站（飞书文档/Notion/Figma 等）与 Web 应用堆积的离线缓存。
-- **可清子路径**：
-  - macOS：`~/Library/Application Support/Google/Chrome/*/Service Worker`
-  - Windows：`%LocalAppData%\Google\Chrome\User Data\*\Service Worker`
-  - Linux：`~/.config/google-chrome/*/Service Worker`
-  - Edge / Brave / Arc 同构路径下的 `Service Worker`
-- **后果**：网页下次访问自动重建，不丢书签、密码和登录态。
+### Chromium 的 Service Worker
 
-### 🟢 ChromeDebug（自动化调试遗留，实战可达 20 GB）
-- **路径**：macOS `~/Library/Application Support/Google/ChromeDebug`（或自定义 CDP 调试 user-data-dir）
-- **前提**：确认当前无调试浏览器进程运行；整个目录可清，下次调试自动重建。
+- 🟢 已识别配置中的 `Service Worker/ScriptCache` 为脚本缓存，退出浏览器后可按该精确子目录处理。
+- 同级注册信息与离线站点数据逐项辨认；用途或重建影响不清楚时标未知。
+
+### ChromeDebug 调试配置
+
+- macOS 的 `~/Library/Application Support/Google/ChromeDebug` 可能含多个浏览器配置。仅将 `*/Cache/Cache_Data` 列为绿灯。
+- 书签、登录数据、站点存储遵守浏览器通用保护规则。其他子项目按实际用途判断。
 
 ### 🟢 浏览器常规 Cache（纯缓存目录）
 - **macOS**：`~/Library/Caches/Google/Chrome/*/Cache`、`Code Cache`；Edge / Arc / Firefox (`cache2`) 同理；Safari 缓存若报 Full Disk Access 权限不足则跳过。
