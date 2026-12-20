@@ -1,33 +1,26 @@
 #!/usr/bin/env python3
-"""
-Strictly read-only cross-platform disk cleanup scanner (macOS / Windows / Linux).
-
-Zero destructive operations: NEVER modifies, moves, or deletes any files.
-Scans disk baseline, Top 5 user-directory hogs, cache-map targets (dev caches,
-browser caches & Service Workers, Lark/Telegram/WeChat, macOS UUID containers),
-stale downloads, stale project build dirs, large files, and app data—outputting
-a deduplicated Green/Yellow/Red (L1/L2/L3) decision table in Markdown or JSON.
-"""
-
+"""Read-only storage inventory. No removal, extraction or report files are created."""
 from __future__ import annotations
 
 import argparse
 import json
-import ntpath
 import os
+import re
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
-import stat
 from pathlib import Path
+from typing import Optional, Sequence
+
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from storage_overview import package_overview, scan_layout, storage_summary
-from typing import List, Optional, Sequence
 
 INSTALLER_EXTS = {
     ".dmg",
@@ -54,15 +47,6 @@ ARCHIVE_EXTS = {
 }
 
 STALE_BUILD_DIRS = {"node_modules", "target", ".venv", "venv", ".next", "build", "dist"}
-PROJECT_MANIFESTS = {
-    "package.json",
-    "Cargo.toml",
-    "pyproject.toml",
-    "requirements.txt",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-}
 
 @dataclass
 class Candidate:
@@ -76,16 +60,26 @@ class Candidate:
     action: str
     is_symlink: bool = False
     reclaimable_bytes: int = 0
+    category: str = ""
+    files: int = 0
+    rule_id: str = ""
+    partial: bool = False
+    volume: str = ""
+    evidence: str = ""
+    shared_bytes: int = 0
+    review_only: bool = False
 
 
 def fmt_bytes(num: int) -> str:
+    if num is None:
+        return "—"
     if num < 0:
         return "0 B"
     units = ("B", "KB", "MB", "GB", "TB")
     val = float(num)
     for unit in units:
         if val < 1000.0 or unit == units[-1]:
-            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
         val /= 1000.0
     return f"{val:.1f} TB"
 
@@ -121,84 +115,7 @@ def safe_run(cmd: Sequence[str], timeout: int = 8) -> Optional[str]:
     return None
 
 
-def build_cache_map_targets(os_name: str) -> List[dict]:
-    """Return high-precision targets aligned with references/cache-map.md."""
-    targets: List[dict] = []
-
-    def add(tier: str, app: str, name: str, patterns: Sequence[str], impact: str, action: str) -> None:
-        targets.append(
-            {
-                "tier": tier,
-                "app": app,
-                "name": name,
-                "patterns": list(patterns),
-                "impact": impact,
-                "action": action,
-            }
-        )
-
-    # --- Cross-platform Dev Toolchains ---
-    add("green", "uv", "uv 包缓存", ["~/Library/Caches/uv"] if os_name == "macOS" else (["%LocalAppData%\\uv\\cache"] if os_name == "Windows" else ["~/.cache/uv"]), "下次装包重下，无状态丢失", "uv cache prune / uv cache clean")
-    add("green", "npm", "npm 缓存", ["~/.npm/_cacache"] if os_name != "Windows" else ["%LocalAppData%\\npm-cache"], "仅清 tarball 缓存，不动 node_modules", "npm cache clean --force")
-    add("green", "pip", "pip 缓存", ["~/Library/Caches/pip"] if os_name == "macOS" else (["%LocalAppData%\\pip\\Cache"] if os_name == "Windows" else ["~/.cache/pip"]), "下次 pip install 重新下载 wheel", "pip cache purge")
-    add("green", "yarn", "yarn 缓存", ["~/Library/Caches/Yarn"] if os_name == "macOS" else (["%LocalAppData%\\Yarn\\Cache"] if os_name == "Windows" else ["~/.cache/yarn"]), "自动重建", "yarn cache clean")
-    add("green", "pnpm", "pnpm store", ["~/Library/pnpm/store"] if os_name == "macOS" else (["%LocalAppData%\\pnpm\\store"] if os_name == "Windows" else ["~/.local/share/pnpm/store"]), "仅移除未被引用的包", "pnpm store prune")
-    add("green", "Go", "Go 构建缓存", ["~/Library/Caches/go-build"] if os_name == "macOS" else (["%LocalAppData%\\go-build"] if os_name == "Windows" else ["~/.cache/go-build"]), "下次 go build 自动重建", "go clean -cache")
-    add("yellow", "Cargo", "Rust Cargo registry 缓存", ["~/.cargo/registry/cache", "~/.cargo/git/checkouts"], "下次编译重拉 crate（严禁碰 ~/.cargo/bin）", "仅清理 registry/cache")
-    add("yellow", "Gradle", "Gradle 依赖缓存", ["~/.gradle/caches"], "下次构建重拉依赖", "清理 ~/.gradle/caches")
-    add("yellow", "Maven", "Maven 本地仓库", ["~/.m2/repository"], "下次构建重拉依赖", "清理 ~/.m2/repository")
-    add("yellow", "Playwright", "浏览器测试内核缓存", ["~/Library/Caches/ms-playwright", "~/.cache/ms-playwright", "%LocalAppData%\\ms-playwright", "~/.cache/puppeteer"], "下次运行自动化测试时重新下载", "删除不用的浏览器版本目录")
-    add("yellow", "ML / LLM", "HuggingFace 模型缓存", ["~/.cache/huggingface"], "大模型重下极耗时，请按子目录逐项确认", "查看模型子目录后手动选择")
-    add("yellow", "ML / LLM", "PyTorch 模型缓存", ["~/.cache/torch"], "预训练权重，请确认后清理", "按需清理子目录")
-    add("yellow", "LM Studio", "本地模型", ["~/.lmstudio/models"], "下载成本高，需逐个模型确认", "在模型管理界面审查")
-    add("yellow", "Ollama", "Ollama 本地大模型", ["~/.ollama/models"], "删后需重新 ollama pull", "使用 ollama rm <model>")
-
-    if os_name == "macOS":
-        # Dev & System
-        add("green", "Homebrew", "Homebrew 下载缓存", ["~/Library/Caches/Homebrew"], "已下载安装包缓存", "brew cleanup --prune=all")
-        add("green", "CocoaPods", "CocoaPods 缓存", ["~/Library/Caches/CocoaPods"], "Pod 缓存，自动重建", "pod cache clean --all")
-        add("green", "Xcode", "Xcode DerivedData", ["~/Library/Developer/Xcode/DerivedData"], "编译产物与索引，打开项目自动重建", "清理 DerivedData")
-        add("green", "Xcode", "项目编译中间产物",
-            ["~/Library/Developer/Xcode/DerivedData/*/Build/Intermediates.noindex"],
-            "下次编译时重建", "关闭正在构建的项目后仅清所列子目录")
-        add("green", "Xcode", "Xcode 模拟器缓存", ["~/Library/Developer/CoreSimulator/Caches"], "模拟器缓存，自动重建", "退出模拟器后仅清该缓存目录")
-        add("red", "Xcode", "发布归档", ["~/Library/Developer/Xcode/Archives"], "含发布归档及调试符号", "仅在 Xcode 中审查归档")
-        add("yellow", "Xcode", "iOS DeviceSupport", ["~/Library/Developer/Xcode/iOS DeviceSupport"], "旧版本真机调试符号", "删除不再使用的旧 iOS 版本")
-        # Browsers (Precision Subpaths!)
-        add("green", "Chrome", "Chrome Service Worker 脚本缓存", ["~/Library/Application Support/Google/Chrome/*/Service Worker/ScriptCache"], "网页离线缓存（不动 IndexedDB/书签/登录态），先退出 Chrome", "退出 Chrome 后仅清所列脚本缓存")
-        add("green", "ChromeDebug", "调试浏览器磁盘缓存", ["~/Library/Application Support/Google/ChromeDebug/*/Cache/Cache_Data"], "调试网页下次重新加载", "关闭调试浏览器后仅清所列缓存子目录")
-        add("green", "Chrome", "Chrome 常规缓存 (仅 Cache)", ["~/Library/Caches/Google/Chrome/*/Cache", "~/Library/Caches/Google/Chrome/*/Code Cache"], "仅清缓存，不影响书签/密码/登录态", "退出 Chrome 后清理缓存目录")
-        add("green", "Edge", "Edge 缓存与 Service Worker", ["~/Library/Caches/Microsoft Edge/*/Cache", "~/Library/Application Support/Microsoft Edge/*/Service Worker/ScriptCache"], "仅清缓存与 SW，不动登录态与书签", "退出 Edge 后清理")
-        add("green", "Firefox", "Firefox 缓存 (cache2)", ["~/Library/Caches/Firefox/Profiles/*/cache2"], "仅清缓存，不动配置与书签", "退出 Firefox 后清理 cache2")
-        add("green", "Arc", "Arc 浏览器缓存", ["~/Library/Caches/company.thebrowser.Browser"], "纯缓存，不影响账号与空间", "退出 Arc 后清理")
-        # High-usage IM / Office Apps
-        add("green", "飞书 / Lark", "飞书文档预览缓存 (profile_explorer)", ["~/Library/Application Support/LarkShell/aha/users/*/profile_explorer"], "仅清文档预览缓存（不动 profile_main/sdk_storage/database）", "先彻底退出飞书及 Helper 进程后清理")
-        add("green", "Telegram", "Telegram 媒体缓存 (postbox/media)", ["~/Library/Group Containers/*Telegram*/account-*/postbox/media"], "查看时自动重下（严禁碰 postbox/db）", "先退出 Telegram 后清理 media 内容")
-        add("yellow", "微信", "微信沙盒容器（仅统计，勿手删）", ["~/Library/Containers/com.tencent.xinWeChat"], "聊天记录与缓存混存，严禁手删哈希库", "请在微信「设置→通用→存储空间→管理」内清理")
-        add("yellow", "废纸篓", "macOS 废纸篓 (~/.Trash)", ["~/.Trash"], "清空后无法直接恢复，请确认其中无误删文件", "确认后清空废纸篓")
-        add("red", "iOS 备份", "本机 iOS 备份 (MobileSync)", ["~/Library/Application Support/MobileSync/Backup"], "含手机完整备份数据，高风险", "如需释放请在访达设备管理中正规删除")
-
-    elif os_name == "Linux":
-        add("green", "系统缩略图", "Thumbnails 缓存", ["~/.cache/thumbnails"], "自动重建", "清理 ~/.cache/thumbnails")
-        add("green", "Chrome", "Chrome/Chromium 缓存与 Service Worker", ["~/.cache/google-chrome/*/Cache", "~/.cache/google-chrome/*/Code Cache", "~/.config/google-chrome/*/Service Worker/ScriptCache", "~/.cache/chromium/*/Cache"], "仅清缓存与 SW，不动登录态与书签", "退出浏览器后清理")
-        add("green", "Firefox", "Firefox 缓存 (cache2)", ["~/.cache/mozilla/firefox/*/cache2"], "仅清缓存", "退出 Firefox 后清理 cache2")
-        add("green", "Edge / Brave", "Edge/Brave 缓存", ["~/.cache/microsoft-edge/*/Cache", "~/.cache/BraveSoftware/Brave-Browser/*/Cache"], "仅清缓存", "退出浏览器后清理")
-        add("green", "APT", "APT 软件包缓存（需用户自跑 sudo）", ["/var/cache/apt/archives"], "已下载 .deb 缓存，不代跑 sudo", "请自行运行：sudo apt clean")
-        add("yellow", "回收站", "Linux 回收站 (~/.local/share/Trash)", ["~/.local/share/Trash/files"], "清空后不可恢复，请确认无重要文件", "确认后清空回收站")
-
-    elif os_name == "Windows":
-        add("green", "GPU 缓存", "DirectX / GPU 着色器缓存", ["%LocalAppData%\\D3DSCache", "%LocalAppData%\\NVIDIA\\DXCache", "%LocalAppData%\\AMD\\DxCache"], "自动重建", "清理着色器缓存目录")
-        add("green", "Chrome", "Chrome 缓存与 Service Worker", ["%LocalAppData%\\Google\\Chrome\\User Data\\*\\Cache\\Cache_Data", "%LocalAppData%\\Google\\Chrome\\User Data\\*\\Code Cache", "%LocalAppData%\\Google\\Chrome\\User Data\\*\\Service Worker\\ScriptCache"], "仅清缓存与 SW，不动 IndexedDB/书签/登录态", "退出 Chrome 后清理")
-        add("green", "Edge", "Edge 缓存与 Service Worker", ["%LocalAppData%\\Microsoft\\Edge\\User Data\\*\\Cache\\Cache_Data", "%LocalAppData%\\Microsoft\\Edge\\User Data\\*\\Code Cache", "%LocalAppData%\\Microsoft\\Edge\\User Data\\*\\Service Worker\\ScriptCache"], "仅清缓存与 SW，不动登录态", "退出 Edge 后清理")
-        add("green", "Firefox", "Firefox 缓存 (cache2)", ["%LocalAppData%\\Mozilla\\Firefox\\Profiles\\*\\cache2"], "仅清缓存", "退出 Firefox 后清理")
-        add("green", "飞书 / Lark", "飞书文档预览缓存 (profile_explorer)", ["%AppData%\\LarkShell\\aha\\users\\*\\profile_explorer", "%LocalAppData%\\LarkShell\\aha\\users\\*\\profile_explorer"], "仅清预览缓存（不动 profile_main 与数据库）", "退出飞书进程后清理")
-        add("yellow", "微信", "微信数据目录（仅统计，勿手删）", ["%UserProfile%\\Documents\\WeChat Files"], "聊天记录与文件混存，严禁手删", "请在微信「设置→文件管理/存储空间」内清理")
-        add("red", "Windows.old", "旧版系统升级备份", ["C:\\Windows.old"], "删后无法回退旧版 Windows，严禁手删", "使用系统自带磁盘清理 (cleanmgr) 或存储感知清理")
-
-    return targets
-
-
-def scan_docker() -> List[dict]:
+def scan_docker() -> list[dict]:
     out = safe_run(["docker", "system", "df", "--format", "{{json .}}"], timeout=6)
     if not out:
         return []
@@ -215,19 +132,31 @@ def scan_docker() -> List[dict]:
 
 
 MIB = 1024 ** 2
-BRANCH_ENTRY_LIMIT = 160_000
-SCAN_ENTRY_LIMIT = 1_200_000
+# Unbounded by default. A finite test/diagnostic limit never makes a partial cache safe.
+SCAN_ENTRY_LIMIT = None
 PROTECTED_DIRS = {".git", ".svn", ".hg", ".ssh", ".gnupg", ".kube", ".aws", "keychains",
                   "indexeddb", "local storage", "session storage", "profile_main", "sdk_storage",
-                  "database", "db", "volumes", "login data", "cookies", "bookmarks"}
-OVERVIEW_DIRS = {"applications", "cloudstorage", "mobile documents", "onedrive", "dropbox",
-                 "google drive", "photo booth library"}
+                  "database", "db", "volumes", "login data", "cookies", "bookmarks", ".docker"}
+
 PROTECTED_FILES = {"bookmarks", "cookies", "login data", "history", "preferences", "docker.raw", "bookmarks.bak", "cookies-journal",
                    "ext4.vhdx", "credentials.toml"}
 PERSONAL_TYPES = ARCHIVE_EXTS | INSTALLER_EXTS | {
     ".pdf", ".docx", ".pptx", ".xlsx", ".pages", ".key", ".mp4", ".mov", ".mkv", ".avi",
     ".wav", ".mp3", ".jpg", ".jpeg", ".png", ".heic", ".psd",
 }
+
+
+PROTECTED_DIRS |= {".pki", ".azure", "passwords", "keystore", "credentials", ".password-store", ".secrets"}
+PROTECTED_FILES |= {".netrc", ".npmrc", "credentials", "auth.json", "login data-journal", ".git"}
+PROTECTED_SUFFIX = (".db", ".sqlite", ".sqlite3", ".keychain-db", ".db-wal", ".db-shm",
+                    ".sqlite-wal", ".sqlite-shm", ".sqlite3-shm", ".sqlite3-wal", ".p12",
+                    ".p8", ".pem", ".pfx", ".kdbx", ".jks", ".key", ".mobileprovision", ".der", ".keystore")
+BUNDLES = (".app", ".xcarchive", ".photoslibrary", ".dsym", ".framework", ".appex")
+ARCHIVE_TYPES = ARCHIVE_EXTS | INSTALLER_EXTS | {".ipa", ".apk", ".jar", ".tar", ".zst", ".xz", ".cab"}
+SECRET_DIRS = {".ssh", ".aws", ".pki", ".azure", ".gnupg", ".kube", ".password-store", ".secrets",
+               "keychains", "passwords", "keystore", "credentials", "secrets"}
+PROTECTED_DIRS |= SECRET_DIRS
+RESTRICTED_AREAS = {"照片", "音乐", "邮件", "信息", "iCloud 云盘", "云盘", "macOS", "Windows", "系统", "其他用户与共享"}
 
 
 @dataclass
@@ -238,425 +167,643 @@ class Footprint:
     complete: bool = True
     newest_mtime: float = 0
     contains_decision: bool = False
+    files: int = 0
+    pending_files: int = 0
+    blocked: bool = False
+    modules_only: bool = True
+    compiled_only: bool = True
+    source_or_state: bool = False
+    # Tentative child details survive only if a matching parent turns out mixed.
+    breakdown: Optional[list] = None
+    grouped_bytes: int = 0
+    grouped_files: int = 0
 
     def merge(self, child):
         self.size += child.size
         self.exclusive += child.exclusive
         self.unresolved += child.unresolved
+        self.files += child.files
+        self.pending_files += child.pending_files
         self.newest_mtime = max(self.newest_mtime, child.newest_mtime)
         self.complete &= child.complete
         self.contains_decision |= child.contains_decision
+        self.blocked |= child.blocked
+        self.modules_only &= child.modules_only
+        self.compiled_only &= child.compiled_only
+        self.source_or_state |= child.source_or_state
+        if child.breakdown:
+            if self.breakdown is None:
+                self.breakdown = []
+            self.breakdown.extend(child.breakdown)
+            self.grouped_bytes += child.grouped_bytes
+            self.grouped_files += child.grouped_files
+
+    def remember(self, path, threshold):
+        count = self.pending_files - self.grouped_files
+        size = self.unresolved - self.grouped_bytes
+        if count and size >= threshold:
+            if self.breakdown is None:
+                self.breakdown = []
+            self.breakdown.append((path, size, count))
+            self.grouped_bytes += size
+            self.grouped_files += count
+
+
+def metadata_only(st):
+    return (getattr(st, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000)
+            or getattr(st, "st_file_attributes", 0) & 0x441400)
+
+
+def protected(name):
+    return (name in PROTECTED_FILES or name in PROTECTED_DIRS or name.startswith(".env")
+            or name.endswith(PROTECTED_SUFFIX))
+
+
+def local_roots(system, home, volumes):
+    if system == "macOS":
+        return [Path("/")] + [Path(v["mount"]) for v in volumes
+                              if v.get("scope") == "附加本地卷" and v.get("mount")]
+    if system == "Windows":
+        return [Path(v["mount"]) for v in volumes if v.get("mount")] or [Path(home.anchor)]
+    return [Path("/")] + [Path(v["mount"]) for v in volumes if v.get("mount") not in (None, "/")]
 
 
 class StorageScan:
     def __init__(self, system, args, home=None):
+        import artifacts
+        import storage_map
+
+        self.artifacts = artifacts.Inventory(getattr(args, "release", []))
+        self.maps = storage_map
         self.system = system
         self.home = home or Path.home()
         self.args = args
+        self.scope = getattr(args, "scope", "focused")
+        self.requested = [Path(p).expanduser().absolute() for p in getattr(args, "root", [])]
+        self.map = storage_map.StorageMap(system, self.home, getattr(args, "map", None),
+                                          not self.requested and home is None)
         self.categories, self.summaries = scan_layout(system, self.home)
-        self.overview_paths = {self.home / "Pictures", self.home / "Music"}
-        if system == "macOS":
-            self.overview_paths.update({self.home / "Library/Mail", self.home / "Library/Messages"})
-        self.by_category = {}
+        self.extra_roots = {p for p in self.map.exact if not p.is_relative_to(self.home)}
+        self.volumes = []
+        self.roots = []
+        self.by_category = Counter()
+        self.buckets = defaultdict(Counter)
         self.partial = set()
         self.home_sizes = []
         self.candidates = []
         self.findings = []
-        self.issue_count = 0
-        self.total_left = SCAN_ENTRY_LIMIT
+        self.issue_count = self.finding_count = self.entries = self.files = 0
         self.issues = []
-        self.finding_count = 0
-        self.issue_counts = {}
-        self.package_sizes = {}
-        self.installed_apps = set()
+        self.issue_counts = Counter()
+        self.files_per_category = Counter()
+        self.paths_per_issue = defaultdict(Counter)
+        self.large_files = []
+        self.root_sizes = []
+        self.directories_by_size = []
         self.hard_links = set()
-        self.device_bytes = {}
-        self.rules = {}
-        self.wildcards = {}
-        self.extra_roots = set()
+        self.directories = set()
+        self.device_bytes = Counter()
         self.cutoff = time.time() - args.stale_days * 86400
-        self.min_target = args.min_target_mb * MIB
-        self.min_finding = max(1, args.min_target_mb) * MIB
-        for rule in build_cache_map_targets(system):
-            for pattern in rule["patterns"]:
-                if pattern.startswith("~/"):
-                    path = self.home / pattern[2:]
-                else:
-                    if system == "Windows":
-                        path = Path(ntpath.expandvars(pattern).replace("\\", os.sep))
-                    else:
-                        path = Path(os.path.expandvars(pattern))
-                if not path.is_absolute() or "%" in str(path) or path == self.home or path in self.home.parents:
-                    continue
-                if "*" in str(path):
-                    self.wildcards.setdefault(os.path.normcase(path.name), []).append((path, rule))
-                else:
-                    self.rules[path] = rule
-                    if not path.is_relative_to(self.home):
-                        self.extra_roots.add(path)
+        self.limit = getattr(args, "max_entries", None) or SCAN_ENTRY_LIMIT
+        self.read_artifacts = not getattr(args, "metadata_only", False)
+        self.verify = self.read_artifacts and getattr(args, "verify_duplicates", False)
+        self.group_at = getattr(args, "group_mb", 1) * MIB
+        self.duplicates = []
+        self.ignored = Counter()
+        self.hardlink_bytes = 0
 
-    def rule_for(self, path):
-        if path in self.rules:
-            return self.rules[path]
-        for pattern, rule in self.wildcards.get(os.path.normcase(path.name), ()):
-            if path.match(str(pattern)):
-                return rule
-        return None
 
     def issue(self, path, reason, category):
         self.partial.add(category)
         self.issue_count += 1
-        self.issue_counts[reason] = self.issue_counts.get(reason, 0) + 1
-        if len(self.issues) < 24:
+        self.issue_counts[reason] += 1
+        self.paths_per_issue[category][reason] += 1
+        if len(self.issues) < 32:
             self.issues.append(dict(path=str(path), reason=reason))
-        return Footprint(complete=False)
+        return Footprint(complete=False, blocked=True)
 
-    def observe(self, path, size, status, reason):
-        if size >= self.min_finding:
-            support = self.home / "Library/Application Support"
-            if status == "未知" and self.installed_apps and path != support and path.is_relative_to(support):
-                app = path.relative_to(support).parts[0].casefold()
-                if not any(app in name or name in app for name in self.installed_apps if len(name) >= 3):
-                    reason += "；未匹配常用安装位置的应用名，疑似残留，仍需核实"
-            self.finding_count += 1
-            self.findings.append(dict(path=str(path), size_bytes=size, status=status, reason=reason))
-            if len(self.findings) > 100:
-                self.findings.sort(key=lambda row: -row["size_bytes"])
-                del self.findings[50:]
-            return True
-        return False
+    def observe(self, path, size, status, reason, count=1, category=""):
+        self.finding_count += 1
+        self.findings.append(dict(path=str(path), size_bytes=size, files=count, category=category,
+                                  status=status, reason=reason))
+
+    def root_category(self, path):
+        for p in (path, *path.parents):
+            if p in self.categories:
+                return self.categories[p]
+        return "其他分类"
+
+    def selected_roots(self):
+        if self.requested:
+            return sorted(set(self.requested), key=lambda p: (len(p.parts), str(p)))
+        if self.scope == "all":
+            return local_roots(self.system, self.home, self.volumes)
+        if self.scope == "home":
+            return [self.home]
+        external = {p for p in self.extra_roots if str(p).startswith(("/Library/Caches/", "/var/cache/"))}
+        return [self.home] + sorted(p for p in external if not any(a in external for a in p.parents))
+
 
     def run(self):
-        # Nested roots are visited from their outermost root exactly once.
-        external = {p for p in self.categories if p.is_absolute() and not p.is_relative_to(self.home)
-                    and p not in self.home.parents}
-        external.update(self.extra_roots)
-        roots = [self.home] + sorted(p for p in external if not any(a in external for a in p.parents))
-        for root in roots:
-            category = self.categories.get(root, "其他本地数据")
+        visited = []
+        for root in self.selected_roots():
+            category = self.root_category(root)
             try:
-                st = root.lstat()
-                if root != self.home and root.resolve() != root:
-                    self.issue(root, "目标经由链接，仅概览", category)
+                if (".." in root.parts or root.resolve(strict=True) != root or
+                        any(protected(p.name.casefold()) or p.name.casefold().endswith(BUNDLES)
+                            for p in root.parents if p != self.home
+                            and not (self.system == "macOS" and p == Path("/Volumes")))):
+                    self.issue(root, "根路径经过链接、包或保护区", category)
                     continue
-                self.entries_left = BRANCH_ENTRY_LIMIT
-                self.walk(root, st, st.st_dev, category, False, 0)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                self.issue(root, type(exc).__name__, category)
-        self.findings.sort(key=lambda row: -row["size_bytes"])
-        del self.findings[50:]
+                st = root.lstat()
+                if any(root.is_relative_to(parent) and st.st_dev in devices for parent, devices in visited):
+                    continue
+                if (st.st_dev, st.st_ino) in self.directories:
+                    continue
+                if metadata_only(st):
+                    self.issue(root, "云端占位项，未下载", category)
+                    continue
+                self.boundary = root
+                self.devices = {st.st_dev}
+                if self.system == "macOS" and root == Path("/"):
+                    # Data-volume firmlinks are presented under /Users, /Library, etc.
+                    for p in (self.home, Path("/System/Volumes/Data")):
+                        try:
+                            self.devices.add(p.stat().st_dev)
+                        except OSError:
+                            pass
+                visited.append((root, self.devices))
+                self.roots.append(str(root))
+                # Starting a fresh drill-down must not bypass an enclosing
+                # backup, managed simulator, protected data area or in-app rule.
+                managed = False
+                if self.requested:
+                    for ancestor in root.parents:
+                        parent_rule = self.map.for_path(ancestor, True, root)
+                        if parent_rule and (parent_rule["tier"] == "red" or parent_rule.get("check") == "review"):
+                            managed = True
+                            break
+                result = self.walk(root, st, category, False, managed, 0)
+                self.root_sizes.append(dict(path=str(root), size_bytes=result.size,
+                                            files=result.files, partial=not result.complete))
+            except (OSError, RuntimeError) as exc:
+                if self.requested or not isinstance(exc, FileNotFoundError):
+                    self.issue(root, type(exc).__name__, category)
+        self.findings.sort(key=lambda r: (-r["size_bytes"], r["path"]))
+        self.directories_by_size.sort(key=lambda item: (-item["size_bytes"], item["path"]))
+        self.duplicates = self.artifacts.duplicates()
+        self.candidates.sort(key=lambda c: (("green", "yellow", "red").index(c.tier), -c.size_bytes, c.path))
+        for i, c in enumerate(self.candidates, 1):
+            c.id = i
 
-    def walk(self, path, st, device, inherited, inside_rule, depth):
+    def blocked_root(self, path, name):
+        if self.scope == "focused" and not self.requested and path in (
+                self.home / "Pictures", self.home / "Music", self.home / "Applications"):
+            return "快速模式仅概览"
+        if self.system != "Windows" and str(path) in {
+                "/dev", "/proc", "/sys", "/run", "/net", "/home/automount", "/System/Volumes", "/Volumes"}:
+            return "系统挂载入口或虚拟文件系统"
+        if ((path.parent in (Path("/Users"), Path("/home"))
+             or (self.system == "Windows" and path.parent == self.home.parent))
+                and path != self.home and name not in ("shared", "public")):
+            return "其他用户，仅概览"
+        if name in SECRET_DIRS or name.startswith(".env"):
+            return "受保护目录，仅概览"
+        return None
+
+    def walk(self, path, st, inherited, inside, opaque, depth):
         category = self.categories.get(path, inherited)
+        is_dir = stat.S_ISDIR(st.st_mode)
         name = path.name.casefold()
-        mode = st.st_mode
-        is_dir = stat.S_ISDIR(mode)
-        if (getattr(st, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000)
-                or getattr(st, "st_file_attributes", 0) & (0x1000 | 0x40000 | 0x400000)):
+        if metadata_only(st):
             return self.issue(path, "云端占位项，未下载", category)
-        if (stat.S_ISLNK(mode) or getattr(st, "st_file_attributes", 0) & 0x400
-                or st.st_dev != device or depth > 64):
-            return self.issue(path, "链接、其他卷或深度上限", category)
-        if min(self.entries_left, self.total_left) <= 0:
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+            self.ignored["链接或联接"] += 1
+            return Footprint(complete=False, blocked=True)
+        if st.st_dev not in self.devices:
+            return self.issue(path, "不同卷，分卷统计或未覆盖", category)
+        if depth > 300:
+            return self.issue(path, "目录深度超过安全限制", category)
+        if self.limit and self.entries >= self.limit:
             return self.issue(path, "扫描条目达到上限", category)
-        self.total_left -= 1
-        self.entries_left -= 1
-        if is_dir and (name in OVERVIEW_DIRS or name.endswith((".app", ".photoslibrary"))
-                       or path in self.overview_paths):
-            return self.issue(path, "仅概览，未展开", category)
-        protected = (name in PROTECTED_DIRS or name in PROTECTED_FILES or name.startswith(".env")
-                     or name.endswith((".db", ".sqlite", ".sqlite3", ".keychain-db", ".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm")))
-        if is_dir and protected:
-            # Do not inspect credential stores or databases to establish their contents.
-            return self.issue(path, "受保护目录，仅概览", category)
-        rule = self.rule_for(path)
-        if not inside_rule and not rule and is_dir:
-            rule = self.project_rule(path, st, category)
-        if rule and rule["app"] in {"uv", "npm", "pip", "pnpm", "yarn", "Go", "Cargo", "Maven",
-                                     "Gradle", "Playwright", "Homebrew", "CocoaPods", "Xcode", "ML / LLM", "LM Studio", "Ollama"}:
-            category = "开发者"
+        self.entries += 1
         if is_dir:
-            result = self.walk_directory(path, device, category, inside_rule or bool(rule), depth)
-        elif stat.S_ISREG(mode):
-            size = st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
-            # In-use blocks with links elsewhere may survive deleting any one path.
-            shared = st.st_nlink > 1
-            key = (st.st_dev, st.st_ino)
-            if shared and st.st_ino:
-                if key in self.hard_links:
-                    size = 0
-                self.hard_links.add(key)
-            self.device_bytes[device] = self.device_bytes.get(device, 0) + size
-            self.by_category[category] = self.by_category.get(category, 0) + size
-            result = Footprint(size, 0 if shared else size, size)
-            if protected:
-                self.observe(path, size, "保护", "个人凭据、应用状态或数据库")
-                return Footprint(size=size, complete=False)
-        else:
-            return Footprint(complete=False)
+            reason = self.blocked_root(path, name)
+            if reason:
+                return self.issue(path, reason, category)
+            key = st.st_dev, st.st_ino
+            if st.st_ino and key in self.directories:
+                self.ignored["重复目录"] += 1
+                return Footprint(complete=False, blocked=True)
+            if st.st_ino:
+                self.directories.add(key)
+        elif not stat.S_ISREG(st.st_mode):
+            self.ignored["特殊文件"] += 1
+            return Footprint(complete=False, blocked=True)
 
-        result.newest_mtime = max(result.newest_mtime, st.st_mtime)
-        if rule or not inside_rule:
-            self.classify(path, st, result, rule, category)
-        if path.parent == self.home and is_dir and result.size > 0:
-            self.home_sizes.append(dict(name=path.name, path=str(path), size_bytes=result.size,
-                                        truncated=not result.complete))
+        protected_dir = is_dir and name in PROTECTED_DIRS
+        managed_root = not opaque and (protected_dir or category in RESTRICTED_AREAS)
+        opaque = opaque or managed_root
+        personal = (not opaque and category in ("文稿", "开发者", "其他分类")
+                    and (path.is_relative_to(self.home) or bool(self.requested)))
+        user_file = personal and not inside
+        if is_dir and not opaque and name.endswith(".photoslibrary"):
+            category = "照片"
+            opaque = True
+        if is_dir and not opaque and name.endswith(".app") and not inside:
+            if path.parent in (self.home / "Applications", Path("/Applications")):
+                category = "应用程序"
+        rule = None if opaque else self.map.for_path(path, is_dir, self.boundary)
+        if rule and rule.get("check") == "build-review" and not owned(st):
+            rule = None
+        if rule and rule.get("category") and category != "文稿":
+            category = rule["category"]
+        if is_dir and user_file and not rule:
+            rule = self.project_rule(path)
+        archive_copy = (is_dir and personal and not rule and self.read_artifacts
+                        and ((name == "ipa" and self.maps.plain_directory(path / "Payload")) or (self.verify and path.parent == self.home / "Downloads"
+                                               and self.maps.plain_file(path.with_name(path.name + ".zip")))))
+        if is_dir:
+            bundle = name.endswith(BUNDLES)
+            reference = rule and (rule.get("check") == "review" or rule["tier"] == "red")
+            children_opaque = opaque or bundle or archive_copy or bool(reference)
+            children_inside = inside or bool(rule) or children_opaque
+            result = self.walk_directory(path, category, children_inside, children_opaque, depth)
+            result.newest_mtime = max(result.newest_mtime, st.st_mtime)
+            if archive_copy and result.complete and not result.blocked:
+                from artifacts import compare_folder
+                pair = compare_folder(path, name == "ipa", self.boundary)
+                if pair:
+                    self.artifacts.copies.append(pair)
+                    if pair["verified"]:
+                        green = pair["kind"] == "ipa" and pair["receipt_match"]
+                        rule = dict(app="IPA" if pair["kind"] == "ipa" else "ZIP",
+                                    id="verified-copy", tier="green" if green else "yellow",
+                                    name="已核实的解压副本", impact="已比对所有文件，保留独立原包",
+                                    action="清理前重新核验原包和副本，仅处理解压目录")
+                    else:
+                        result.blocked = True
+            archive = (name.endswith(".xcarchive")
+                       and path.is_relative_to(self.home / "Library/Developer/Xcode/Archives"))
+            if bundle and (not opaque or archive):
+                record = None
+                if name.endswith((".app", ".xcarchive")):
+                    record = self.artifacts.bundle(path, result.size, self.read_artifacts and
+                                                   (owned(st) or category == "应用程序"))
+                if (personal and self.verify and name.endswith(".app") and result.complete
+                        and not result.blocked and owned(st)):
+                    self.artifacts.index_bundle(path, result.size, protected)
+                if (not rule and name.endswith(".app") and personal and ".build" in path.parts
+                        and not record["matches_release"]):
+                    rule = dict(id="test-app", app="项目构建", name="测试应用", tier="yellow", check="review",
+                                impact="同版本也可能包含不同功能", action="核对测试用途，逐项审查")
+                if not rule:
+                    self.retain(path, result, category, "保留应用、调试信息或归档")
+                    result.blocked = True
+            if managed_root or (opaque and not inside):
+                self.retain(path, result, category, "系统管理或个人资料，仅统计")
+                result.blocked = True
+            if inside and not opaque and not rule:
+                result.remember(path, self.group_at)
+            if self.group_at == 0 and (not opaque or not inside) and result.files:
+                self.directories_by_size.append(dict(
+                    path=str(path), category=category, files=result.files, size_bytes=result.size,
+                    partial=not result.complete, shared_bytes=result.size - result.exclusive))
+            if path.parent == self.home and result.size:
+                self.home_sizes.append(dict(name=path.name, path=str(path), size_bytes=result.size,
+                                            truncated=not result.complete))
+        else:
+            result = self.regular(path, st, category)
+            if not opaque and protected(name):
+                self.retain(path, result, category, "凭据、应用状态或数据库")
+                result.blocked = True
+            elif not opaque and name.endswith(".ipa"):
+                # A deliverable remains a deliverable even under dist/, build/ or a cache.
+                record = self.artifacts.bundle(path, result.size, self.read_artifacts and owned(st))
+                if self.verify and personal and owned(st):
+                    self.artifacts.index_file(path, st, result.size)
+                if personal and record["other_build"]:
+                    rule = dict(app="IPA", name=record["status"], id="other-build", tier="yellow",
+                                impact="其他构建可能用于回滚，构建号不能证明内容相同",
+                                action="核对交付、签名和回滚需求后再决定")
+                else:
+                    self.retain(path, result, category, record["status"] + "，保留原包")
+                    result.blocked = True
+            elif not opaque and not inside and not rule:
+                rule = self.personal_rule(path, st, category, user_file, result)
+            if managed_root or (opaque and not inside):
+                self.retain(path, result, category, "系统管理或个人资料，仅统计")
+            if inside and not opaque and invalid_under_parent(name):
+                result.source_or_state = True
+        if not owned(st):
+            result.blocked = True
+        if not opaque and (rule or not inside):
+            self.classify(path, st, result, rule, category, depth)
+        if category != inherited:
+            # Category boundaries cannot be swallowed by a container decision.
+            result.blocked = True
+            if result.pending_files:
+                if opaque:
+                    self.retain(path, result, category, "系统管理或个人资料，仅统计")
+                else:
+                    self.unknown(path, result, category)
         return result
 
-    def walk_directory(self, path, device, category, inside_rule, depth):
+    def walk_directory(self, path, category, inside, opaque, depth):
         result = Footprint()
-        reset_budget = path in (self.home, self.home / "Library", self.home / "AppData")
         try:
             with os.scandir(path) as entries:
-                # Give priority locations a chance before the shared entry budget runs out.
-                ordered = entries
-                if reset_budget:
-                    priorities = {"Documents", "Downloads", "Desktop", "Developer", "Caches",
-                                  "Application Support", "Projects", "Code", "Local"}
-                    ordered = sorted(entries, key=lambda entry: (entry.name not in priorities, entry.name))
-                for entry in ordered:
-                    if self.total_left <= 0:
-                        result.merge(self.issue(path, "全局扫描条目达到上限", category))
-                        break
-                    if reset_budget:
-                        self.entries_left = BRANCH_ENTRY_LIMIT
-                    elif self.entries_left <= 0:
+                for entry in entries:
+                    if self.limit and self.entries >= self.limit:
                         result.merge(self.issue(path, "扫描条目达到上限", category))
                         break
                     child = path / entry.name
                     try:
-                        info = child.lstat() if os.name == "nt" else entry.stat(follow_symlinks=False)
-                        result.merge(self.walk(child, info, device, category, inside_rule, depth + 1))
+                        s = child.lstat() if os.name == "nt" else entry.stat(follow_symlinks=False)
+                        result.merge(self.walk(child, s, category, inside, opaque, depth + 1))
                     except OSError as exc:
                         result.merge(self.issue(child, type(exc).__name__, category))
         except OSError as exc:
             result.merge(self.issue(path, type(exc).__name__, category))
         return result
 
-    def classify(self, path, st, result, rule, category):
-        is_dir = stat.S_ISDIR(st.st_mode)
-        if not rule and result.complete and not is_dir:
-            rule = self.personal_rule(path, st, result.size, category)
-        minimum = self.min_target
-        if rule and rule["app"] in {"Downloads", "个人大文件"}:
-            minimum = 0
-        if rule and rule["app"] == "闲置项目":
-            if result.newest_mtime > self.cutoff:
-                self.observe(path, result.size, "保留", "构建目录含近期变动的文件")
-                result.unresolved = 0
-                return
-            minimum = 50 * MIB
-        if rule and result.size >= minimum:
-            # Reference-only items (wechat, backups, system-managed data) have no release estimate.
-            reference = rule["tier"] == "red" or rule["app"] in {"微信", "废纸篓", "回收站"}
-            if not result.contains_decision and (result.complete or reference):
-                self.candidates.append(Candidate(
-                    0, rule["tier"], rule["app"], rule["name"], str(path), result.size,
-                    rule["impact"], rule["action"], reclaimable_bytes=0 if reference else result.exclusive))
-                result.contains_decision = True
-                result.unresolved = 0
-                return
-        if rule and not result.complete:
-            reason = "含保护项或覆盖不完整，保留此项"
-        else:
-            reason = "用途或删除后果尚未核实"
-            if path.name.casefold() in {"cache", "caches"} or path.parent.name.casefold() in {"caches", ".cache"}:
-                reason = "缓存位置未匹配已验证的子路径"
-            elif path.name == "Documents":
-                reason = "含用户文稿，需核实是否仍要保留"
-        # Aggregate unrecognized files at the nearest meaningful directory. A large
-        # opaque file at the home root still needs a visible owner.
-        if (is_dir or path.parent == self.home) and result.unresolved >= self.min_finding:
-            # Present mixed directories as disjoint portions; never add them to actionable totals.
-            if self.observe(path, result.unresolved, "未知", reason + ("（此目录尚未归因的部分）" if is_dir else "")):
-                result.unresolved = 0
-
-    def project_rule(self, path, st, category):
-        if (path.name not in STALE_BUILD_DIRS or st.st_mtime > self.cutoff
-                or category not in {"开发者", "文稿", "其他本地数据"}):
-            return None
-        if any((path.parent / manifest).is_file() for manifest in PROJECT_MANIFESTS):
-            return dict(tier="yellow", app="闲置项目", name="长期未动的构建目录",
-                        impact="下次使用时需重建", action="确认项目闲置后移入废纸篓")
-        return None
-
-    def personal_rule(self, path, st, size, category):
-        def rule(tier, app, name, impact, action):
-            return dict(tier=tier, app=app, name=name, impact=impact, action=action)
-
+    def regular(self, path, st, category):
+        size = st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
+        shared = st.st_nlink > 1
+        if shared:
+            key = st.st_dev, st.st_ino
+            if st.st_ino and key in self.hard_links:
+                size = 0
+            self.hard_links.add(key)
+            self.hardlink_bytes += size
+        self.files += 1
+        self.files_per_category[category] += 1
+        self.device_bytes[st.st_dev] += size
+        self.by_category[category] += size
         suffix = path.suffix.lower()
-        if (self.system == "macOS" and suffix == ".log" and st.st_mtime <= self.cutoff
-                and path.is_relative_to(self.home / "Library/Logs")):
-            return rule("green", "macOS Logs", "旧日志文件", "清除这份历史日志", "确认后仅清理此文件")
-        if path.parent == self.home / "Downloads":
-            if suffix in INSTALLER_EXTS and size >= 5 * MIB and st.st_mtime <= self.cutoff:
-                return rule("yellow", "Downloads", "旧安装包或磁盘镜像", "需确认仍可取得、且未保存个人备份", "确认无需保留后移入废纸篓")
-            if suffix in ARCHIVE_EXTS and size >= 100 * MIB:
-                return rule("yellow", "Downloads", "大体积压缩包", "可能含未解压资料", "确认无需保留后移入废纸篓")
-        if (category == "文稿" or path.parent == self.home) and suffix in PERSONAL_TYPES and size >= self.args.min_file_mb * MIB:
-            return rule("yellow", "个人大文件", "个人大文件", "可能为重要个人资料", "用户逐项确认后移入废纸篓")
-        return None
+        return Footprint(size=size, exclusive=0 if shared else size, unresolved=size,
+                         files=1, pending_files=1, newest_mtime=st.st_mtime,
+                         modules_only=suffix in self.maps.MODULES, compiled_only=suffix in self.maps.COMPILED)
 
-    def top_home(self):
-        return sorted(self.home_sizes, key=lambda row: -row["size_bytes"])[:5]
+    def project_rule(self, path):
+        if (path.name not in STALE_BUILD_DIRS or path == self.boundary
+                or not self.maps.marker(path.parent)):
+            return None
+        return dict(id="project-output", app="项目依赖与构建", name=path.name,
+                    tier="yellow", check="stale-tree",
+                    impact="可能有本地修改或离线依赖，确认锁文件、构建方式和最近使用情况",
+                    action="仅在确认可重建后移入废纸篓")
 
-    def category_rows(self):
-        rows = [dict(name=k, size_bytes=self.by_category.get(k),
-                     status="部分可读" if k in self.partial else "已扫描路径合计")
-                for k in self.by_category.keys() | self.partial]
-        rows.sort(key=lambda row: -(row["size_bytes"] or 0))
-        for name, status in self.summaries.items():
-            if name in self.package_sizes:
-                rows.append(dict(name=name, **self.package_sizes[name]))
-            else:
-                rows.append(dict(name=name, size_bytes=None, status=status))
-        return rows
+    def personal_rule(self, path, st, category, user_file, result):
+        if not user_file:
+            return None
+        ext = path.suffix.lower()
+        size = result.size
+        large = size >= getattr(self.args, "min_file_mb", 200) * MIB
+        if large and size:
+            self.large_files.append(dict(path=str(path), category=category, size_bytes=size))
+        if self.verify and owned(st):
+            self.artifacts.index_file(path, st, size)
+        if self.read_artifacts and owned(st) and ext in (".zip", ".apk", ".jar"):
+            self.artifacts.archive(path, size)
+        if category != "文稿" and path.parent != self.home:
+            return None
+        if ext in INSTALLER_EXTS:
+            title = "安装包或磁盘镜像"
+        elif ext in ARCHIVE_TYPES:
+            title = ("大体积" if size >= 100 * MIB else "") + "压缩包"
+        elif ext in PERSONAL_TYPES:
+            title = "个人资料"
+        else:
+            return None
+        return dict(app="个人大文件" if large else "个人文件", name=title, tier="yellow", id="personal",
+                    impact="可能是唯一原件、备份或交付物，需核对用途",
+                    action="逐项确认后才可移入废纸篓")
+
+    @staticmethod
+    def consume(result):
+        result.unresolved = result.pending_files = 0
+        result.contains_decision = True
+        result.breakdown = None
+        result.grouped_bytes = result.grouped_files = 0
+
+    def retain(self, path, result, category, reason):
+        if result.unresolved or result.pending_files:
+            self.buckets[category]["keep"] += result.unresolved
+            self.observe(path, result.unresolved, "保护", reason, result.pending_files, category)
+        self.consume(result)
+
+    def unknown(self, path, result, category, reason=None):
+        if result.unresolved or result.pending_files:
+            if not reason:
+                reason = "本层剩余文件，用途未判明" if result.complete else "仅统计可访问部分，禁止整项清理"
+            for subpath, size, count in result.breakdown or ():
+                self.observe(subpath, size, "未知", reason, count, category)
+            rest = result.pending_files - result.grouped_files
+            if rest:
+                self.observe(path, result.unresolved - result.grouped_bytes, "未知", reason, rest, category)
+        self.consume(result)
+
+    def classify(self, path, st, result, rule, category, depth):
+        if not result.pending_files:
+            return
+        is_dir = stat.S_ISDIR(st.st_mode)
+        if not rule:
+            if depth == 0 or (is_dir and (
+                    result.unresolved >= self.group_at or path.parent == self.home
+                    or path.parent.name.casefold() in ("caches", "cache", ".cache", "data", "downloads")
+                    or path.name.casefold() in ("caches", "cache", "tmp", "logs", "documents"))):
+                self.unknown(path, result, category)
+            return
+        check = rule.get("check", "cache")
+        tier = rule["tier"]
+        if tier == "red":
+            self.retain(path, result, category, rule["name"] + " · " + rule["impact"])
+            return
+        if check in ("stale-tree", "stale-file") and result.newest_mtime >= self.cutoff:
+            self.retain(path, result, category, "近期有更新，保留")
+            return
+        valid = (result.complete and not result.blocked and not result.contains_decision)
+        if check == "stale-tree" and result.source_or_state and path.name in {"build", "dist", "target"}:
+            valid = False
+        if check in ("modules", "compiled"):
+            valid &= is_dir and (result.modules_only if check == "modules" else result.compiled_only)
+        elif check == "library":
+            valid &= not is_dir and path.suffix.lower() == ".a" and self.read_artifacts
+            if valid:
+                try:
+                    with path.open("rb") as f:
+                        valid = f.read(8) == b"!<arch>\n"
+                except OSError:
+                    valid = False
+        elif check == "stale-file":
+            valid &= not is_dir
+        elif tier == "green" and rule["id"] != "verified-copy":
+            valid &= is_dir and not result.source_or_state
+        if check == "build-review" and (not is_dir or not owned(st)):
+            valid = False
+        if not valid and not (check == "review" and tier == "yellow" and not result.contains_decision):
+            self.unknown(path, result, category, "含保护项、未读项、其他用途或已单独计数的子项")
+            return
+        # Account for each file once. Even when all its links are inside a cache,
+        # a shared inode has no guaranteed recoverable size.
+        safe = result.exclusive if tier == "green" else 0
+        if tier == "green":
+            self.buckets[category]["green"] += safe
+            self.buckets[category]["keep"] += result.unresolved - safe
+        else:
+            self.buckets[category]["yellow"] += result.unresolved
+        self.candidates.append(Candidate(
+            id=0, tier=tier, app=rule["app"], name=rule["name"], path=str(path),
+            size_bytes=result.unresolved, impact=rule["impact"], action=rule["action"],
+            reclaimable_bytes=safe, category=category, files=result.pending_files,
+            rule_id=rule["id"], partial=not valid, volume=str(self.boundary),
+            evidence=rule.get("evidence", ""),
+            shared_bytes=result.size - result.exclusive, review_only=check in ("review", "build-review")))
+        self.consume(result)
 
     def coverage(self):
-        return dict(issue_count=self.issue_count, by_reason=self.issue_counts, examples=self.issues,
-                    finding_count=self.finding_count,
-                    size_basis="文件分配块；平台未提供分配块时采用文件长度。与系统储存分类近似对应。")
+        return dict(scope="roots" if self.requested else self.scope, roots=self.roots,
+                    root_summaries=self.root_sizes, entries=self.entries, files=self.files,
+                    issue_count=self.issue_count, by_reason=dict(self.issue_counts),
+                    examples=self.issues, finding_count=self.finding_count, ignored=dict(self.ignored),
+                    known_shared_bytes=self.hardlink_bytes, hash_errors=self.artifacts.hash_errors,
+                    partial_categories=sorted(self.partial), by_category=dict(self.paths_per_issue))
+
+    def category_rows(self, references=None):
+        references = references or {}
+        names = set(self.by_category) | self.partial | set(references)
+        if not self.requested:
+            names |= set(self.categories.values())
+        rows = []
+        for name in sorted(names, key=lambda key: (-self.by_category[key], key)):
+            measured = self.by_category[name]
+            totals = self.buckets[name]
+            unknown = measured - totals["green"] - totals["yellow"] - totals["keep"]
+            if unknown < 0:
+                raise RuntimeError("分类存在重复计量：" + name)
+            ref = references.get(name)
+            delta = ref - measured if ref is not None else None
+            status = "部分可读" if name in self.partial else "已遍历可见路径"
+            if not measured and not self.files_per_category[name]:
+                status = "未测得（有跳过项）" if name in self.partial else "未测得"
+            if delta is not None and delta < 0:
+                status += "，超出参考值，需核对口径"
+            rows.append(dict(name=name, size_bytes=measured, files=self.files_per_category[name],
+                             total_bytes=ref if ref is not None else measured, reference_bytes=ref,
+                             safe_bytes=totals["green"], review_bytes=totals["yellow"], keep_bytes=totals["keep"],
+                             unknown_bytes=unknown, gap_bytes=max(0, delta) if delta is not None else None,
+                             difference_bytes=delta, coverage_pct=percent(measured, ref),
+                             analyzed_pct=percent(measured - unknown, measured), status=status))
+        return rows
+
+
+def owned(st):
+    return not hasattr(os, "getuid") or st.st_uid == os.getuid()
+
+
+def invalid_under_parent(name):
+    # A cache path alone does not prove that its contents are disposable.
+    return (protected(name) or name.endswith((".swift", ".py", ".m", ".mm", ".go", ".rs", ".java",
+            ".tsx", ".jsx", ".md", ".txt", ".pages", ".pdf", ".doc", ".docx", ".xls", ".xlsx",
+            ".jpg", ".jpeg", ".heic", ".mov", ".mp4", ".ipa", ".dmg", ".psd", ".keynote"))
+            or name in ("package.json", "package-lock.json", "cargo.toml", "pyproject.toml", "podfile",
+                        "go.mod", "requirements.txt", "package.swift"))
+
+
+def percent(value, total):
+    return round(100 * value / total, 2) if total else None
+
+
+def category_total(text):
+    matched = re.fullmatch(r"([^=\x00-\x1f]{1,64})\s*=\s*(\d{1,16}(?:\.\d{1,8})?)\s*([KMGT]?I?B)?",
+                           text.strip(), flags=re.I)
+    if not matched or not matched[1].strip():
+        raise argparse.ArgumentTypeError("格式应为 文稿=22.46GB 或 开发者=600MiB")
+    from decimal import Decimal
+    unit = (matched[3] or "B").upper()
+    power = "BKMGT".find(unit[0])
+    if power < 0:
+        raise argparse.ArgumentTypeError("不支持的单位")
+    return matched[1].strip(), int(Decimal(matched[2]) * (1024 if "I" in unit else 1000)**power)
+
+
+def nonnegative(value):
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("必须大于或等于零")
+    return n
+
+
+def cli():
+    parser = argparse.ArgumentParser(description="只读盘点本地储存空间。不会删除、移动或解压文件。")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument("--scope", choices=("all", "home", "focused"), default="all",
+                          help="默认遍历可访问的本地卷。home 仅用户目录，focused 快速检查常见路径")
+    location.add_argument("--root", action="append", default=[], help="仅检查指定本地路径，可重复")
+    parser.add_argument("--category-total", action="append", type=category_total, default=[],
+                        help="同设备、同范围的分类参考值，示例 文稿=22.46GB，可重复")
+    parser.add_argument("--map", help="改用指定的本机补充地图，内置地图始终启用")
+    parser.add_argument("--check-map", action="store_true", help="校验地图后退出，不遍历文件")
+    parser.add_argument("--release", action="append", default=[], help="已核实的交付标识 app.id@1.2.3+45，可重复")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--metadata-only", action="store_true", help="仅文件系统属性，不读包或文件内容")
+    mode.add_argument("--verify-duplicates", action="store_true", help="额外读取个人文件比对同内容副本和 ZIP 解压目录")
+    parser.add_argument("--stale-days", type=nonnegative, default=30, help="项目产物和日志的审查天数")
+    parser.add_argument("--group-mb", type=nonnegative, default=1, help="未判明目录的汇总粒度（MiB），0 逐层显示")
+    parser.add_argument("--min-file-mb", type=nonnegative, default=200, help="个人文件突出显示门槛（MiB）")
+    parser.add_argument("--min-target-mb", type=nonnegative, default=0, help="只过滤 Markdown 候选展示（MiB）")
+    parser.add_argument("--limit", type=nonnegative, default=20, help="Markdown 各明细组最多显示多少行，0 全部")
+    parser.add_argument("--max-entries", type=nonnegative, default=0, help="仅诊断用，限制遍历条目，0 不限")
+    parser.add_argument("--docker", action="store_true", help="另查本地 Docker 空间，只作参考")
+    args = parser.parse_args()
+    if args.root and args.docker:
+        parser.error("--root 不查询范围外的 Docker 数据")
+    if len(dict(args.category_total)) != len(args.category_total):
+        parser.error("同一分类只能指定一个参考值")
+    if any(not re.fullmatch(r"[a-zA-Z0-9.-]+@[\w.-]+\+[\w.-]+", token) for token in args.release):
+        parser.error("--release 使用 app.id@1.2.3+45，须来自交付凭据")
+    return parser, args
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Strictly read-only cross-platform disk cleanup scanner.")
-    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
-    parser.add_argument("--min-file-mb", type=int, default=200, help="Large file threshold in MiB (default: 200)")
-    parser.add_argument("--stale-days", type=int, default=30, help="Age threshold in days for stale installers/builds (default: 30)")
-    parser.add_argument("--min-target-mb", type=int, default=10, help="Minimum cache target size in MiB to display (default: 10)")
-    args = parser.parse_args()
-    if min(args.min_file_mb, args.min_target_mb, args.stale_days) < 0:
-        parser.error("扫描阈值必须为非负数")
-
-    os_name = detect_os()
-    disk, volumes = storage_summary(os_name, safe_run)
-    report = StorageScan(os_name, args)
-    if os_name == "macOS":
-        report.package_sizes = package_overview(report.home, safe_run, report.installed_apps)
-    report.run()
-    for volume in volumes:
-        mount = volume.get("mount")
-        if not mount or volume["used_bytes"] is None:
-            continue
-        try:
-            accounted = report.device_bytes.get(os.stat(mount).st_dev, 0)
-        except OSError:
-            continue
-        volume["measured_file_bytes"] = accounted
-        if volume["used_bytes"] >= accounted:
-            volume["outside_measured_files_bytes"] = volume["used_bytes"] - accounted
-    candidates = report.candidates
-    top_home = report.top_home()
-    docker_info = scan_docker()
-    tm_snapshots: List[str] = []
-    if os_name == "macOS":
-        tm_out = safe_run(["tmutil", "listlocalsnapshots", "/"], timeout=5)
-        report.summaries["本地快照"] = "已查询，容量由系统管理" if tm_out is not None else "无法取得快照清单"
-        if tm_out:
-            tm_snapshots = [ln.strip() for ln in tm_out.splitlines() if "com.apple.TimeMachine" in ln]
-
-    tier_order = {"green": 0, "yellow": 1, "red": 2}
-    candidates.sort(key=lambda c: (tier_order[c.tier], -c.size_bytes))
-    for idx, c in enumerate(candidates, start=1):
-        c.id = idx
-
-    totals = {t: sum(c.size_bytes for c in candidates if c.tier == t) for t in ("green", "yellow", "red")}
-
-    payload = {
-        "os": os_name,
-        "disk": disk,
-        "volumes": volumes,
-        "storage_categories": report.category_rows(),
-        "findings": report.findings,
-        "coverage": report.coverage(),
-        "estimated_reclaimable_bytes": sum(c.reclaimable_bytes for c in candidates if c.tier == "green"),
-        "top_home_dirs": top_home,
-        "totals": totals,
-        "candidates": [asdict(c) for c in candidates],
-        "docker": docker_info,
-        "macos_local_snapshots": tm_snapshots,
-    }
-
-    if args.format == "json":
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    parser, args = cli()
+    from report import build_report, render
+    system = detect_os()
+    try:
+        report = StorageScan(system, args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+    if args.check_map:
+        print(json.dumps(dict(system=system, active_rules=len(report.map.loaded),
+                              maps=[str(p) for p in report.map.paths]), ensure_ascii=False))
         return 0
-
-    # Markdown output aligned with SKILL.md chat template
-    top_cand = max(candidates, key=lambda c: c.size_bytes) if candidates else None
-    print("## 磁盘现状与 Top 5 占用")
-    print(f"- 操作系统：{os_name} ({platform.platform()})")
-    if disk.get("status"):
-        print(f"- 主磁盘：{disk['status']}")
+    disk, volumes = ({}, []) if args.root else storage_summary(system, safe_run)
+    report.volumes = volumes
+    report.run()
+    snapshots = []
+    if system == "macOS" and not args.root:
+        if args.scope == "focused" and not args.metadata_only:
+            report.summaries["快速模式包索引（另列，不累加）"] = package_overview(report.home, safe_run)
+        tm = safe_run(["tmutil", "listlocalsnapshots", "/"], timeout=5)
+        if tm is not None:
+            snapshots = [line.strip() for line in tm.splitlines() if "com.apple.TimeMachine" in line]
+        report.summaries["本地快照"] = "容量由系统管理" if tm is not None else "无法取得快照清单"
+    docker = []
+    if args.docker:
+        endpoint = safe_run(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])
+        if not os.environ.get("DOCKER_HOST") and endpoint and endpoint.startswith(("unix://", "npipe://")):
+            docker = scan_docker()
+        else:
+            report.summaries["Docker"] = "未确认本地端点，跳过"
+    data = build_report(report, args, disk, volumes, snapshots, docker)
+    if args.format == "json":
+        json.dump(data, sys.stdout, ensure_ascii=False)
+        print()
     else:
-        print(
-            f"- 主磁盘 (`{disk['mount']}`)：已用 {fmt_bytes(disk['used_bytes'])} / "
-            f"总计 {fmt_bytes(disk['total_bytes'])}（可用 {fmt_bytes(disk['free_bytes'])}，使用率 {disk['used_percent']}%）"
-        )
-    print(
-        f"- 绿灯预计可释放（估算）：{fmt_bytes(payload['estimated_reclaimable_bytes'])} | "
-        f"🟡 黄灯待判约 {fmt_bytes(totals['yellow'])} | 🔴 红灯参考约 {fmt_bytes(totals['red'])}"
-    )
-    if top_cand:
-        print(f"- 单项最大候选项：`{top_cand.name}`（{fmt_bytes(top_cand.size_bytes)}）")
-    if top_home:
-        summary_str = " · ".join(f"`~/{r['name']}` ({fmt_bytes(r['size_bytes'])})" for r in top_home)
-        print(f"- 家目录 Top 5 大户：{summary_str}")
-
-    print("\n### 储存空间概览")
-    print(report.coverage()["size_basis"])
-    for volume in volumes:
-        amount = fmt_bytes(volume["used_bytes"]) if volume["used_bytes"] is not None else "大小未知"
-        gap = volume.get("outside_measured_files_bytes")
-        detail = f"，与已扫描文件相差约 {fmt_bytes(gap)}" if gap is not None else ""
-        print(f"- {volume['name']}：{amount}（{volume['scope']}{detail}）")
-    for row in report.category_rows():
-        amount = fmt_bytes(row["size_bytes"]) if row["size_bytes"] is not None else "大小未知"
-        print(f"- {row['name']}：{amount}（{row['status']}）")
-    if report.findings:
-        print(f"\n### 大目录下钻（共 {report.finding_count} 项，列出最大的 {len(report.findings)} 项）")
-        for row in report.findings:
-            print(f"- {row['status']} · `{row['path']}` · {fmt_bytes(row['size_bytes'])}：{row['reason']}")
-    detail = report.coverage()
-    if detail["issue_count"]:
-        print(f"\n扫描覆盖提示（共 {detail['issue_count']} 项，以下为样例）")
-        for issue in detail["examples"]:
-            print(f"- {issue['reason']} · `{issue['path']}`")
-    headers = {
-        "green": "### 🟢 绿灯：安全可清（删后自动重建，无数据丢失）",
-        "yellow": "### 🟡 黄灯：需你判断（含用户数据或重建成本高，仅可逆或应用内清理）",
-        "red": "### 🔴 红灯：不建议手删（仅参考 / 需正规方式处理）",
-    }
-
-    for tier in ("green", "yellow", "red"):
-        rows = [c for c in candidates if c.tier == tier]
-        print(f"\n{headers[tier]}")
-        if not rows:
-            print("- 暂未发现超过阈值的项目。")
-            continue
-        print("| 编号 | 归属应用/工具 | 项目 | 路径 | 占用大小 | 删除后果 / 建议 |")
-        print("| :--- | :--- | :--- | :--- | ---: | :--- |")
-        for c in rows:
-            print(f"| #{c.id} | {c.app} | {c.name} | `{c.path}` | {fmt_bytes(c.size_bytes)} | {c.impact}（建议：{c.action}） |")
-
-    if docker_info:
-        print("\n### 🐳 Docker 空间概览（只读 `docker system df`）")
-        print("| 类型 | 总数 | 活跃 | 总占用 | 可回收 |")
-        print("| :--- | ---: | ---: | ---: | ---: |")
-        for d in docker_info:
-            print(
-                f"| {d.get('Type', '')} | {d.get('TotalCount', '')} | {d.get('Active', '')} | "
-                f"{d.get('Size', '')} | {d.get('Reclaimable', '')} |"
-            )
-        print("> 注意：Docker Volumes 可能存有数据库数据，默认不清理。")
-
-    if tm_snapshots:
-        print(f"\n### ⏱️ macOS 本地 Time Machine 快照（共 {len(tm_snapshots)} 个，归入「系统及其他」）")
-        for snap in tm_snapshots[:10]:
-            print(f"- `{snap}`")
-
-    return 0
+        render(data, args, fmt_bytes)
+    return 0 if report.roots else 1
 
 
 if __name__ == "__main__":

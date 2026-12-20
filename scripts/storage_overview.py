@@ -56,6 +56,14 @@ def storage_summary(system, run):
         except (KeyError, ValueError, TypeError, ZeroDivisionError, StopIteration, plistlib.InvalidFileException):
             volumes.append(dict(name=root, mount=root, used_bytes=disk["used_bytes"] if "status" not in disk else None,
                                 scope="仅根卷统计，未取得 APFS 容器用量"))
+        # Other local data volumes are separate inventory roots. Mounted network
+        # shares and disk images are not followed just because they are visible.
+        for line in (run(["mount"]) or "").splitlines():
+            source, _, target = line.partition(" on ")
+            target, _, options = target.rpartition(" (")
+            if (source.startswith("/dev/disk") and target.startswith("/Volumes/") and "local" in options
+                    and not any(v.get("mount") == target for v in volumes)):
+                volumes.append(volume_info(target, "附加本地卷"))
     elif system == "Windows" and os.name == "nt":
         import ctypes
         for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
@@ -69,7 +77,7 @@ def storage_summary(system, run):
         try:
             for item in json.loads(raw or "{}").get("filesystems", []):
                 dev = item.get("maj:min")
-                if item["target"] == "/" or item["source"].startswith("/dev/"):
+                if item["target"] == "/" or (item["source"].startswith("/dev/") and not item["source"].startswith("/dev/loop")):
                     if dev in seen:
                         continue
                     seen.add(dev)
@@ -85,31 +93,35 @@ def scan_layout(system, home):
     categories.update({home / name: "开发者" for name in (
         "Developer", "Code", "code", "Projects", "projects", "Workspace", "workspace", "Workspaces",
         "dev", "src", "repos", "github", "work", ".npm", ".cargo", ".gradle", ".m2", ".ollama")})
-    summaries = {"应用程序": "仅概览，可在系统储存设置查看",
-                 "照片图库": "仅概览，可在系统储存设置查看",
-                 "其他用户": "仅概览，参考系统统计"}
+    categories.update({home: "其他分类", home / "Pictures": "照片", home / "Music": "音乐",
+                       home / "Applications": "应用程序", home / "Public": "文稿"})
+    summaries = {}
     if system == "macOS":
         categories.update({
-            home / "Library": "系统数据（可定位部分）", home / "Library/Developer": "开发者",
+            Path("/usr"): "macOS", Path("/usr/local"): "开发者", Path("/bin"): "macOS",
+            Path("/sbin"): "macOS", Path("/System"): "macOS", Path("/Applications"): "应用程序", Path("/Library"): "系统数据",
+            Path("/Users/Shared"): "其他用户与共享", Path("/private"): "系统数据",
+            home / "Library": "系统数据", home / "Library/Developer": "开发者",
+            home / "Library/Mobile Documents": "iCloud 云盘", home / "Library/CloudStorage": "云盘",
             home / "Library/Mail": "邮件", home / "Library/Messages": "信息",
             home / "Library/Application Support/MobileSync/Backup": "iOS 备份",
             home / ".Trash": "废纸篓", Path("/Library/Developer"): "开发者",
-            Path("/Library/Application Support"): "系统数据（可定位部分）",
-            Path("/Library/Caches"): "系统数据（可定位部分）",
-            Path("/private/var/log"): "系统数据（可定位部分）", Path("/Users/Shared"): "共享数据",
+            Path("/Library/Application Support"): "系统数据",
+            Path("/Library/Caches"): "系统数据",
+            Path("/private/var/log"): "系统数据",
         })
         tmp_path = Path(os.environ.get("TMPDIR", "/")).resolve()
         if tmp_path.is_relative_to(Path("/private/var/folders")) and tmp_path.name == "T":
-            categories[tmp_path] = "系统数据（可定位部分）"
-        summaries.update({"macOS 本体": "仅概览，参见系统卷",
-                          "本地快照": "系统管理；快照名称单列，容量未归因",
-                          "iCloud 云盘": "仅概览，参考储存设置中的本机用量"})
+            categories[tmp_path] = "系统数据"
     elif system == "Windows":
         categories.update({home / "AppData": "应用数据",
                            Path(os.environ.get("ProgramData", r"C:\ProgramData")): "共享应用数据"})
-        summaries["Windows 本体"] = "仅概览，参考系统统计"
+        for var, name in (("SystemRoot", "Windows"), ("ProgramFiles", "应用程序"), ("ProgramFiles(x86)", "应用程序")):
+            if var in os.environ:
+                categories[Path(os.environ[var])] = name
     else:
-        categories.update({home / ".cache": "用户缓存", home / ".local/share": "应用数据",
+        categories.update({Path("/usr"): "系统", Path("/opt"): "应用程序", Path("/var"): "系统数据",
+                           home / ".cache": "用户缓存", home / ".local/share": "应用数据",
                            Path("/var/cache"): "系统缓存", Path("/var/log"): "系统日志"})
     return categories, summaries
 

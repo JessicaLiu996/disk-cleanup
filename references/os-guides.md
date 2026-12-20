@@ -1,76 +1,28 @@
-# OS 数据布局与安全执行参考（macOS / Windows / Linux）
+# 各系统的扫描范围和可逆处理
 
-分析扫描结果与执行删除时，按当前系统查阅对应章节。
+优先运行 `scripts/scan_disk.py`。手工查找时先看卷与文件系统边界，再检查对应目录。所有路径都视作数据，保留原始参数，不把文件名拼进脚本。扫描前后用同一卷和同一工具取值。禁止自动提权、跟随链接、触发云端下载或为了扫描去挂载磁盘。
 
----
+## macOS
 
-## 1. macOS
+- 从「系统设置 → 通用 → 储存空间」核对分类，记录设备、时间和单位。系统分类会变化，路径分类与苹果索引口径不完全相同。没有读数时不要猜测。`diskutil info -plist /` 与 `diskutil apfs list -plist` 可核对启动容器和各卷，`df -k /` 只作补充。`tmutil listlocalsnapshots /` 只读查看本地快照，不能从条数推断大小。
+- 检查 `/Applications`、`~/Applications`、`/System`、`/Library`、`/private`、用户目录及可识别的本地数据卷。不要把 `/System/Volumes/Data` 与根目录下映射到同一数据卷的文件重复相加。云端占位、其他用户、虚拟入口及受保护目录列为未覆盖。附加卷、磁盘镜像和网络盘要核实来源。
+- 开发者数据重点检查 `~/Library/Developer`、`/Library/Developer`、项目构建子目录和临时编译目录。对 `CoreSimulator` 先核对设备、运行时与用途，保留 App 数据和照片。用 Xcode 的设备与平台管理界面审查，禁止直接删除模拟器、运行时、dyld 或发布归档目录。
+- 文稿检查桌面、下载、文稿、影片和项目文件夹。系统数据区分 `Application Support`、`Containers`、`Group Containers`、`Caches`、`Logs` 和系统管理数据。容器按应用和具体子路径核实，不能删除整个用户配置。照片图库仅汇总，整理原件需通过「照片」。备份走访达设备管理。
+- 获批的可逆处理优先使用访达「移到废纸篓」，或在已安装并验证适用于当前卷的情况下用 `trash` 工具传入单个精确绝对路径。不要用永久删除作回退，不自动清空废纸篓。应用本体与扩展优先使用官方卸载方式。
 
-### 数据布局与排查要点
-- **神秘 UUID Container 追查**：`~/Library/Containers/` 下若出现几十 GB 的 UUID 目录，只读检查其 `Data/Documents/`、`Data/Library/` 里的 bundle id 或 `.plist` 确认归属应用，并留意隐藏目录（如 `.Downloads/`）。
-- **大户常见分布**：`~/Library/Caches/*`、`~/Library/Application Support/*`、`~/Library/Developer/Xcode/*`、`~/Library/Group Containers/*`、`~/Downloads`（`.dmg`/`.pkg`）、`~/.Trash`。
-- **iOS 备份**：`~/Library/Application Support/MobileSync/Backup` 属于高价值个人数据，归 🔴 仅提示不自动清理。
+## Windows
 
-### 系统级空间（不上红灯，归「系统及其他」）
-- **APFS 本地 Time Machine 快照**：只读查看 `tmutil listlocalsnapshots /`。若删除大文件后 `df` 剩余空间未立刻上升，向用户解释 APFS 可清除空间/本地快照机制；如需手动清理，仅提供 `tmutil deletelocalsnapshots <date>` 由用户自定。
-- **Docker Desktop (`Docker.raw`)**：删镜像后宿主机空间未立刻回落属正常，提示在 Docker Desktop 中回收空间或等待自动压缩。
+- 「设置 → 系统 → 存储」对照类别，`Get-Volume` 检查本地固定卷。所有可读固定盘都纳入默认扫描。文件长度可能不同于 NTFS 的实际分配，尤其是压缩、稀疏和共享文件。不要跟随重解析点、联接、卷挂载点或 OneDrive 占位项。
+- 检查 `%LocalAppData%`、`%AppData%`、个人文件夹、项目与其他固定盘。使用 `Get-Item -Force -LiteralPath` 和 `Get-ChildItem -Force -LiteralPath` 逐级查看。聊天记录、用户配置、备份和其他用户数据保留。
+- Windows.old、WinSxS、更新、休眠文件、虚拟内存由系统管理。系统清理通过存储感知或磁盘清理界面。WSL 和 Docker 虚拟磁盘只汇总。不要直接处理 `ext4.vhdx`，压缩和删除虚拟磁盘是两种不同操作。
+- 获批的个人文件使用资源管理器「删除」并确认能进入回收站。程序化处理可用 Microsoft.VisualBasic.FileIO.FileSystem 的 `DeleteFile` 或 `DeleteDirectory`，明确指定 `SendToRecycleBin`，先确认当前卷可恢复。出现永久删除提示时停止。
 
-### 安全可逆删除（移入废纸篓）
-```bash
-# 优先用 Finder 入废纸篓（首次会弹自动化授权，点允许）
-osascript -e 'tell application "Finder" to delete POSIX file "/absolute/path/to/item"'
-# 或已安装 trash CLI 时：
-trash "/absolute/path/to/item"
-```
+## Linux
 
----
+- 使用 `findmnt --json --list --output TARGET,SOURCE,MAJ:MIN` 和 `df -k` 对照本地卷。避免绑定挂载重复、虚拟目录、远程文件系统和容器镜像内层。必要时用 `du -x -k --max-depth=1 -- /绝对路径` 逐级查明占用，记录权限错误，不把重叠结果相加。
+- 检查 `~/.cache`、`~/.local/share`、项目、下载、`/var/cache`、`/var/log`、`/opt` 等。包管理器缓存、系统日志和其他用户目录只提示正规管理方式。日志占用可用 `journalctl --disk-usage` 查看。
+- 获批且支持回收站的文件可用 `gio trash -- /绝对路径` 或已安装的 `trash-put`，不支持则跳过。确认工具作用范围和实际结果，不能改为永久删除。
 
-## 2. Windows
+## 复测
 
-### 数据布局与排查要点
-- **多盘符原则**：列出所有盘符水位，但**诊断与自动清理聚焦系统盘 `C:`**（缓存、AppData、Temp 基本都在 `C:`）。其他盘（`D:`、`E:` 等）多为个人资料或游戏，仅作 🟡 展示，不自动建议清理。
-- **大户常见分布**：`%LocalAppData%`（`Temp`、浏览器缓存、`pip`/`uv`/着色器缓存）、`%AppData%`（Roaming 应用数据）、`%UserProfile%\Downloads`（`.exe`/`.msi`/`.iso`）、`%UserProfile%\.gradle`/`.m2`/`.cargo`、`C:\$Recycle.Bin`。
-- **联接目录（Junction）与项目保护**：清理前检查符号链接/联接（`Get-Item -Force` 查看 `LinkType`），联接不计入实体大小，不跟随删除；`.git` 文件也是 worktree 标识，绝不把活跃项目仅因体积大标为可清理。
-
-### 系统级空间（不上红灯，绝不手删，仅给系统工具命令）
-- **`C:\Windows\WinSxS`**：组件存储，**绝对禁止手删**；可建议管理员运行 `DISM /Online /Cleanup-Image /StartComponentCleanup`。
-- **`C:\Windows\SoftwareDistribution\Download` / `C:\Windows.old`**：建议走 Windows **设置 → 系统 → 存储 → 存储感知** 或 `cleanmgr`（磁盘清理）安全处理。
-- **`hiberfil.sys` / `pagefile.sys`**：系统休眠与虚拟内存，禁止手删。
-- **WSL2 / Docker Desktop (`ext4.vhdx`)**：在 WSL2 内删文件后虚拟磁盘不会自动缩容，可提示 `wsl --shutdown` 后通过 `Optimize-VHD` 或 `diskpart compact vdisk` 回收。
-
-### 安全可逆删除（移入回收站，PowerShell）
-```powershell
-Add-Type -AssemblyName Microsoft.VisualBasic
-# 文件：
-[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("C:\absolute\path\to\file", 'OnlyErrorDialogs', 'SendToRecycleBin')
-# 目录：
-[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("C:\absolute\path\to\dir", 'OnlyErrorDialogs', 'SendToRecycleBin')
-```
-*(清空回收站仅在用户明确批准后执行：`Clear-RecycleBin -Confirm:$false`。)*
-
----
-
-## 3. Linux
-
-### 数据布局与排查要点
-- **大户常见分布**：`~/.cache/*`、`~/.npm`、`~/.cargo`、`~/.gradle`、`~/.m2`、`~/go/pkg`、`~/.local/share/Trash`、`~/.local/share/*`、`~/snap/*/current/.cache`、`~/Downloads`（`.deb`/`.rpm`/`.AppImage`/`.iso`）。
-- **挂载点校验**：家目录下可能挂载网络盘、移动硬盘或独立 ZFS/btrfs 子卷；判断大目录归属前可用 `findmnt -T <路径>` 核对所属文件系统。
-- **符号链接布局（`clear_contents`）**：若 `~/.cache`、`~/.npm`、`~/.cargo` 等本身是指向集中目录的符号链接，清理时**只删其内部内容、保留软链与目录本身**，防止链接悬空。
-- **权限受限目录**：普通用户无权读取 `/var/lib/docker`、`/root` 时静默跳过并注明「无权限未计入」，绝不擅自提权。
-
-### 系统级清理命令（需要 `sudo`，只给命令不代跑）
-- **包缓存**：
-  - Debian / Ubuntu：`sudo apt autoremove && sudo apt clean`
-  - Fedora / RHEL：`sudo dnf autoremove && sudo dnf clean all`
-  - Arch：`sudo pacman -Sc`（或 `paccache -rk2`）
-- **Systemd 日志**：先 `journalctl --disk-usage` 查看，建议 `sudo journalctl --vacuum-size=200M` 或 `--vacuum-time=7d`。
-- **Snap 旧禁用版本（Ubuntu 等）**：`snap list --all | awk '/disabled/{print $1, $3}'` 查看后按需 `sudo snap remove <name> --revision=<rev>`。
-- **Flatpak 无用运行时**：`flatpak uninstall --unused`。
-
-### 安全可逆删除（移入回收站）
-```bash
-# GNOME / KDE 通用（优先）
-gio trash "/absolute/path/to/item"
-# 回退方案（若安装了 trash-cli）
-trash-put "/absolute/path/to/item"
-```
+同一次操作分别记录候选估算、移入回收站的体积和可用空间净变化。实际净变化等于操作后可用空间减去操作前可用空间。硬链接、文件系统克隆、快照、打开但已删除的文件、后台写入和索引刷新都可能导致三者不同。禁止用预估值替代实测。

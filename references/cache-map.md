@@ -1,123 +1,56 @@
-# 活的缓存地图（Cache Map）
+# 缓存、构建与交付判断
 
-跨平台（macOS / Windows / Linux）排雷手册。每条记录明确写清：**是什么、精准可清子路径、同级绝不能碰的路径、删除前提与推荐命令**。
+[内置地图](storage-map.json) 是扫描器读取的路径、系统、风险、验证方法和影响。此页解释如何核对证据和补充规则。先检查扫描范围与归属，再判断有无用途。目录叫 `cache`、`temp`、`build` 或 `backup` 都不足以证明可删。
 
-> **地图原则**：地图上没有的路径，查清归属和用途前一律标「未知，不动」。每次实测发现新的安全大户，经用户确认后可按末尾模板追加到本文件。
+## 从目录下钻到可判断的单元
 
----
+1. 用 `--root` 缩小范围。项目规则从项目清单所在目录开始，浏览器从对应用户配置目录开始。用 `--group-mb 0 --format json` 看各层未计入其他判断的剩余项。不可把下钻的结果加回原总量。
+2. 核对应用或项目标识，确认属于缓存、依赖、安装本体、个人数据、交付包还是未知。看完整子树有无数据库、源码、额外文件、软链、工作区、近期活动和未读部分。用最小的可独立重建单元给建议。
+3. 报文件数、占用、证据、重建成本和不清理的理由。可确认用途的小文件也要纳入清单。单个未知小文件可按归属分组。空文件只能报数量，不能虚报可回收字节。
+4. 继续追查每个分类的主要未知分支。应用本体、照片图库、模拟器、垃圾篓等受管理空间只计量或走原生管理界面。混合目录和只读观察项不可作为整目录删除目标。
 
-## 1. 开发工具链
+## 常见边界
 
-### 🟢 uv（Python 包缓存）— 常见几十 GB 大户
-- **路径**：macOS `~/Library/Caches/uv` · Linux `~/.cache/uv` · Windows `%LocalAppData%\uv\cache`
-- **推荐命令**：`uv cache prune`（仅清未用）或 `uv cache clean`（全清）
-- **踩坑提示**：`uv cache clean` 遇到残缺缓存可能报 `No such file or directory`，报错不代表没清掉，清完复测目录体积即可。
-- **后果**：下次装包重新下载，无项目状态丢失。
+| 类型 | 核对内容与建议 |
+|---|---|
+| uv、pip、npm、pnpm、Yarn、Go | 先查工具实际缓存位置、版本、离线需求、运行进程和共享链接。`uv cache prune`、`pnpm store prune` 等只针对工具确认可清的部分，命令范围超出授权时停用。保护项目与本地修改。 |
+| Homebrew、CocoaPods | 先预览并对照下载缓存的具体清单。`brew cleanup -n` 还可能列出旧版本，不能把所有结果视为下载缓存。 |
+| Cargo、Gradle、Maven、Playwright、模型 | 本地构建、手工发布的依赖、浏览器版本或模型可能无法再次下载。按版本和依赖关系审查。 |
+| Xcode / Swift / React Native | 用工程清单和构建路径确认 `Intermediates.noindex`、模块缓存、生成的静态库，继续校验内容。保留源码树中的库、`Pods` 修改、`.xcarchive`、dSYM 和签名材料。模拟器运行时与设备按系统管理，设备可能含唯一的测试数据。 |
+| 项目依赖和临时工作区 | 核对根清单、锁文件、完整子树最新时间、是否运行、源仓库与未提交改动。`node_modules`、`.venv`、`target`、`dist`、临时副本均不可仅凭年龄删除。 |
+| Chrome、Edge、Firefox、Arc | 仅核对具体配置下的磁盘缓存、代码缓存或 `Service Worker/ScriptCache`。不要整体处理配置目录、Service Worker、离线存储、IndexedDB、书签、密码、Cookie 或登录态。 |
+| 飞书、Telegram、微信、QQ、钉钉、企业微信、视频应用 | 预览和媒体可能含离线唯一副本。优先在应用内管理，保护聊天库、未同步文件、草稿及下载。不按容器或 UUID 批量处理。 |
+| Docker、WSL、系统备份 | 使用原生工具查看回收范围。镜像、容器、构建缓存、卷分开判断。保留 Docker Volumes、`Docker.raw`、`ext4.vhdx` 和本机设备备份。 |
+| 下载与个人文件 | 安装包、压缩包、磁盘镜像也可能是交付件或唯一备份。先找独立原件与恢复方式，确认后仅对精确副本做可逆操作。 |
 
-### 🟢 npm / pnpm / yarn / pip / conda
-| 工具 | 常见路径（macOS / Linux / Windows） | 推荐原生命令 | 说明 |
-| :--- | :--- | :--- | :--- |
-| **npm** | `~/.npm/_cacache` / `%LocalAppData%\npm-cache` | `npm cache clean --force` | 仅清 tarball 缓存，不动项目 `node_modules` |
-| **pnpm** | `~/Library/pnpm/store` · `~/.local/share/pnpm/store` · `%LocalAppData%\pnpm\store` | `pnpm store prune` | 仅移除未被引用的包 |
-| **yarn** | `~/Library/Caches/Yarn` · `~/.cache/yarn` · `%LocalAppData%\Yarn\Cache` | `yarn cache clean` | 自动重建 |
-| **pip** | `~/Library/Caches/pip` · `~/.cache/pip` · `%LocalAppData%\pip\Cache` | `pip cache purge` | 仅清 wheel/HTTP 缓存 |
-| **conda** | `~/miniconda3/pkgs`、`~/anaconda3/pkgs` | 先 `conda clean --all --dry-run` 再 `conda clean --all -y` | 保留已有虚拟环境 |
+## 应用版本和文件副本
 
-### 🟢 Homebrew / CocoaPods / Go
-- **Homebrew**（macOS/Linux）：先 `brew cleanup -n` 预览，确认后 `brew cleanup --prune=all`（路径 `~/Library/Caches/Homebrew`）。
-- **CocoaPods**（macOS）：`pod cache clean --all`（路径 `~/Library/Caches/CocoaPods`）。
-- **Go**：`go clean -cache`（🟢 构建缓存）；`go clean -modcache`（🟡 模块缓存，删后下次编译重拉）。
+- `.app`、`.ipa`、`.xcarchive` 按 Info.plist 的 Bundle ID、版本、构建号及平台分组。举例，1.2 (21) 和 1.2 (22) 属于不同构建。同号也可能是不同签名、不同平台或不同内容。区分归档、独立交付包、安装后的 App 和验证解压目录。
+- 用户明确指出交付记录，或有足够的发布凭据后才传 `--release 'org.example.app@1.2+22'`。匹配只说明构建身份相符，不能证明某个文件就是交付原件。原包、回滚版本和符号文件单独保留。
+- 同目录恰有一个可读 IPA 和 `ipa/Payload` 时，按完整相对路径、长度和 SHA-256 流式比对包内文件，包含 Payload 之外的文件。只有副本完全匹配且另有 `ipa-verification.json` 的 `ipaSha256` 或 `sha256` 与原包一致时，才可能建议清理解压目录。该回执不能证明发布。比对不做落盘解压。缺失、多包、附加文件、损坏、超限、读取失败均保留。
+- `--verify-duplicates` 额外核对个人文件和「下载」里的同名 ZIP 解压目录。内容相同的独立文件仅列为提示，不计入可回收空间。压缩包内部逻辑大小、已安装副本、归档和版本明细不能重复相加。其他格式照常统计，即使不支持其内部解析。
 
-### 🟢 / 🟡 Xcode & 移动端构建（macOS）
-- **🟢 `~/Library/Developer/Xcode/DerivedData`**：编译产物与索引，动辄 10–40 GB，删后下次打开项目重编。
-- **🟢 `~/Library/Developer/CoreSimulator/Caches`**：退出模拟器后仅处理这个缓存目录。失效设备及其数据需要在 Xcode 中单独审查。
-- **🟡 `~/Library/Developer/Xcode/iOS DeviceSupport`**：旧版真机调试符号，可删不再连接的旧 iOS 版本。
-- **🔴 `~/Library/Developer/Xcode/Archives`**：历史打包归档（含 dSYM），需确认无发版追溯需求再动。
+## 本机地图格式
 
-### 🟡 Cargo / Gradle / Maven / Playwright
-- **Cargo（Rust）**：可清 `~/.cargo/registry/cache` 与 `~/.cargo/git/checkouts`；**🚫 绝不碰 `~/.cargo/bin` 和 `~/.cargo/credentials.toml`**。
-- **Gradle / Maven**：`~/.gradle/caches`、`~/.m2/repository`（重下依赖，较耗时）。
-- **Playwright / Puppeteer**：`~/Library/Caches/ms-playwright` / `~/.cache/ms-playwright` / `%LocalAppData%\ms-playwright`（每个浏览器内核 500 MB – 2 GB）。
+本机地图默认位于 `~/.config/disk-cleanup/storage-map.json`。用户明确同意记录后才创建或合并，保留已有条目，限制为当前用户可读写。`--map` 临时替换本机补充文件，内置规则仍然有效。指定 `--root` 时为隔离扫描，需显式传 `--map` 才读取本机补充文件。不得在公共仓库保存私人地图。
 
-### 🟡 Docker
-- **只读体检**：`docker system df`
-- **安全清理**：`docker builder prune -f`（构建缓存）、`docker image prune -f`（悬空镜像）；确认无用旧镜像后再考虑 `docker image prune -a`。
-- **🚫 绝对红线**：**绝不默认执行 `docker system prune --volumes`**（Volumes 可能存放本地数据库数据），且**绝不直接手删 `Docker.raw` / `ext4.vhdx`**。
-
-### 🟡 闲置项目构建目录
-- `node_modules`、`target`、`.venv`、`venv`、`.next`、`build`、`dist`：必须满足**父目录存在依赖清单**（`package.json`、`Cargo.toml`、`pyproject.toml` 等）且长期未修改（默认 > 30 天），归 🟡 经确认再删。
-
-### 🟡 ML / LLM 本地模型缓存
-- `~/.cache/huggingface`、`~/.cache/torch`、`~/.ollama/models`、`~/.lmstudio/models`：单模型动辄 5–50 GB、重下极耗时，**必须列出子目录/模型名由用户逐项选择**（Ollama 优先用 `ollama rm <model>`）。
-
----
-
-## 2. 浏览器（极易藏 20–30 GB 隐藏大户）
-
-> **通用前提**：清理浏览器缓存前**必须先退出对应浏览器进程**，否则边删边重建或锁文件报错。
-> **通用红线（🚫 绝不能碰）**：`Bookmarks`、`Login Data`、`Cookies`、`History`、`Preferences`、`IndexedDB`（网页应用本地数据库/草稿/登录态）、`Local Storage`。
-
-### Chromium 的 Service Worker
-
-- 🟢 已识别配置中的 `Service Worker/ScriptCache` 为脚本缓存，退出浏览器后可按该精确子目录处理。
-- 同级注册信息与离线站点数据逐项辨认；用途或重建影响不清楚时标未知。
-
-### ChromeDebug 调试配置
-
-- macOS 的 `~/Library/Application Support/Google/ChromeDebug` 可能含多个浏览器配置。仅将 `*/Cache/Cache_Data` 列为绿灯。
-- 书签、登录数据、站点存储遵守浏览器通用保护规则。其他子项目按实际用途判断。
-
-### 🟢 浏览器常规 Cache（纯缓存目录）
-- **macOS**：`~/Library/Caches/Google/Chrome/*/Cache`、`Code Cache`；Edge / Arc / Firefox (`cache2`) 同理；Safari 缓存若报 Full Disk Access 权限不足则跳过。
-- **Windows**：`%LocalAppData%\Google\Chrome\User Data\*\Cache\Cache_Data`、`Code Cache`；Edge / Firefox (`cache2`) 同理。
-- **Linux**：`~/.cache/google-chrome/*/Cache`、`~/.cache/chromium/*/Cache`、`~/.cache/mozilla/firefox/*/cache2`。
-
----
-
-## 3. 高频中文 / 办公 / 国民应用
-
-### 🟢 飞书 / Lark（实战可从 48 GB 压到 9.5 GB）
-- **路径**：macOS `~/Library/Application Support/LarkShell` · Windows `%AppData%\LarkShell` / `%LocalAppData%\LarkShell`
-- **🟢 仅可清子路径**：`aha/users/<user-id>/profile_explorer`（纯文档预览缓存；多账号用户每个 `<user-id>` 都需查看）。
-- **🚫 同级绝不能碰**：`profile_main`（登录态，删了需重扫码）、`sdk_storage`、`database`（本地消息库）。
-- **前提**：必须先彻底退出飞书及全部 `Lark Helper` 进程再清理。
-
-### 🟢 Telegram Desktop（媒体缓存永不自动清理，可达几十 GB）
-- **路径**：macOS `~/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/account-*/postbox/media`（Windows/Linux 位于 `tdata/user_data` 媒体缓存目录）
-- **🟢 可清**：仅清理 `postbox/media` 下的缓存内容，查看时自动重新下载。
-- **🚫 同级绝不能碰**：`postbox/db`（本地消息数据库与索引）、`tdata` 账号认证文件。
-- **前提**：先退出 Telegram。
-
-### 🟡 微信（WeChat）— 绝不盲删沙盒
-- **路径**：macOS `~/Library/Containers/com.tencent.xinWeChat` · Windows `Documents\WeChat Files`
-- **安全处置**：聊天记录、图片视频缓存、接收文件混在哈希目录内，手动删极易损坏消息库。**始终优先引导走微信客户端内：设置 → 通用 → 存储空间 → 管理**，由微信自行清理缓存。
-- **🚫 绝对红线**：禁止碰任何哈希命名的消息数据库目录。
-
-### 🟡 QQ / 钉钉 / 企业微信
-- **同微信原则**：优先引导走各自 App 内的「设置 → 存储空间」清理；仅在用户明确要求时清理确认无误的 `Caches` 子目录，绝不碰消息库与接收文件目录。
-
-### 🟡 B站客户端 / 视频类离线缓存容器
-- **辨认方式**：macOS 常藏在 `~/Library/Containers/<UUID>/Data/Documents/` 或 `Data/Library/` 下带 `com.bilibili.*` 标识的目录，大头在隐藏目录（如 `.Downloads/*.bilitask`）。
-- **处置**：归 🟡（用户可能还要看离线视频），确认不再观看后**移入废纸篓**或在客户端内删除。
-
----
-
-## 4. 绝对禁止清单（任何情况下都不动）
-
-- 密钥与凭据：`~/Library/Keychains`、`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`.env*`
-- 个人数据根目录：`Documents`、`Desktop`、`Pictures`/`Photos`、`Music`、`Movies`、iCloud/OneDrive/Dropbox 云盘同步目录（仅在发现超大单个文件时作为 🟡 提醒用户自行判断，绝不批量清理）
-- 应用状态与消息库：浏览器 `Bookmarks`/`Login Data`/`Cookies`/`IndexedDB`/`Local Storage`、微信哈希库、飞书 `sdk_storage`/`database`、Telegram `postbox/db`
-- 源码与系统核心：`.git` 目录、本地数据库（`.sqlite`/`.db`）、Docker Volumes、`/System`、`/usr`、`/bin`、`/etc`、`C:\Windows\System32`、`C:\Windows\WinSxS`、`C:\Program Files`
-
----
-
-## 5. 活地图沉淀模板（发现新大户经验证安全后追加）
-
-```markdown
-### 🟢 / 🟡 <应用名> — <完整路径>
-- **是什么**：<用途说明>
-- **可清子路径**：`<精确子路径>`
-- **🚫 同级禁碰**：`<绝不能删的同级目录/文件>`
-- **清理前提与命令**：<是否需先退进程 / 原生命令>
-- **实战备注**：<实测释放量与重建成本>
+```json
+{
+  "version": 1,
+  "rules": [{
+    "id": "sample-render-staging",
+    "systems": ["macOS", "Windows", "Linux"],
+    "tier": "yellow",
+    "app": "示例渲染器",
+    "name": "分辨率预览",
+    "patterns": ["@/.render/*/previews"],
+    "evidence": "工程清单和工具设置表明可重建预览，原始素材在其他目录",
+    "impact": "首次打开会重新生成，保护同级原始素材",
+    "action": "在应用里核实并单独审查"
+  }]
+}
 ```
+
+- `~/` 以当前用户目录为起点，`@/` 以清单可核实的项目根为起点。只允许单层通配，不跨目录、链接或卷。项目清单包括 `package.json`、`Cargo.toml`、`Package.swift`、`Podfile`、`pyproject.toml` 等，详见 [匹配代码](../scripts/storage_map.py)。
+- 补充条目必须写明 `evidence`，只允许 `yellow` 或 `red`，不能改分类、覆盖内置规则或放宽保护。`action` 是供人核对的描述，禁止当作命令运行。
+- 先执行 `python3 -B scripts/scan_disk.py --check-map --map /绝对路径/storage-map.json`，通过后以 `--root` 和同一 `--map` 做小范围验证，查看 JSON 的 `rule_id` 和保护项。核实后再保留到默认位置。后续默认扫描会重新读取。通用规则须脱敏、补测试、审核后才能并入内置地图。
